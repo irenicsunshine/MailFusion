@@ -427,3 +427,84 @@ button:disabled { opacity: 0.55; cursor: default; }
   .btn-signout { color: #f28b82; border-color: #5c2b29; }
   .btn-signout:hover:not(:disabled) { background: #3c2020; }
 }
+
+/* ─── Reading scroll wrapper ─────────────────────────────────────────────── */
+.reading-scroll {
+  flex: 1; overflow-y: auto; display: flex; flex-direction: column;
+  min-height: 0; padding-bottom: 32px;
+}
+.reading-scroll .reading-body { display: flex; flex-direction: column; }
+.reading-scroll .email-iframe {
+  width: 100%; height: calc(100vh - 340px); min-height: 300px;
+  border: none; border-radius: 4px; flex-shrink: 0;
+}
+.reading-scroll .email-plain {
+  white-space: pre-wrap; word-break: break-word;
+  font-family: inherit; font-size: 14px; line-height: 1.8;
+  color: var(--text-main); padding: 4px 0 20px;
+}
+
+/* ─── Attachments section ────────────────────────────────────────────────── */
+.attachments-section {
+  margin-top: 20px; padding-top: 16px;
+  border-top: 1px solid var(--border); flex-shrink: 0;
+}
+.attachments-header {
+  display: flex; align-items: center; gap: 7px;
+  font-size: 12px; font-weight: 600; color: var(--text-sub);
+  letter-spacing: 0.4px; margin-bottom: 10px;
+}
+.attachments-grid {
+  display: flex; flex-wrap: wrap; gap: 8px;
+}
+.attachment-chip {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 12px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--bg); cursor: default;
+  min-width: 160px; max-width: 220px;
+  transition: background 0.1s;
+}
+.attachment-chip:hover { background: var(--bg-hover); }
+.attachment-icon {
+  width: 28px; height: 28px; border-radius: 4px;
+  background: #e8f0fe; display: flex; align-items: center; justify-content: center;
+  flex-shrink: 0;
+}
+.attachment-info { min-width: 0; }
+.attachment-name {
+  font-size: 12px; font-weight: 500; color: var(--text-main);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  display: block; max-width: 150px;
+}
+.attachment-size { font-size: 11px; color: var(--text-faint); }
+
+/* ─── Thread section ─────────────────────────────────────────────────────── */
+.thread-section {
+  margin-top: 20px; flex-shrink: 0;
+}
+.thread-divider {
+  display: flex; align-items: center; gap: 10px;
+  font-size: 12px; color: var(--text-faint); margin-bottom: 10px;
+}
+.thread-divider::before, .thread-divider::after {
+  content: ''; flex: 1; height: 1px; background: var(--border);
+}
+.thread-card {
+  border: 1px solid var(--border); border-radius: 8px;
+  margin-bottom: 6px; overflow: hidden; cursor: pointer;
+  transition: box-shadow 0.15s;
+}
+.thread-card:hover { box-shadow: 0 1px 6px rgba(0,0,0,0.08); }
+.thread-card-header {
+  display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px;
+  background: var(--bg);
+}
+.thread-sender { font-size: 13px; font-weight: 600; color: var(--text-main); }
+.thread-snippet {
+  font-size: 12px; color: var(--text-sub);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  margin-top: 2px;
+}
+.thread-card-body { border-top: 1px solid var(--border); }
+.thread-card-body .email-iframe { height: 300px; min-height: 200px; }
+.thread-card-body .email-plain { padding: 12px 14px; font-size: 13px; }

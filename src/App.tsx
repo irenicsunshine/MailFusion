@@ -56,6 +56,16 @@ function formatDate(dateStr: string): string {
   }
 }
 
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// ── Thread message type ───────────────────────────────────────────────────────
+
+type ThreadItem = { id: string; from: string; date: string; subject: string; snippet: string };
+
 // ── Reading pane (shared between Gmail + Outlook) ────────────────────────────
 
 function ReadingPane({
@@ -65,6 +75,10 @@ function ReadingPane({
   viewMode,
   setViewMode,
   onClose,
+  thread,
+  threadBodies,
+  expandedThreadIds,
+  onExpandThread,
 }: {
   selected: { subject: string; from: string; date: string } | null;
   emailBody: EmailBody | null;
@@ -72,6 +86,10 @@ function ReadingPane({
   viewMode: "formatted" | "plain";
   setViewMode: (m: "formatted" | "plain") => void;
   onClose: () => void;
+  thread?: ThreadItem[];
+  threadBodies?: Record<string, EmailBody | null>;
+  expandedThreadIds?: Set<string>;
+  onExpandThread?: (id: string) => void;
 }) {
   if (!selected) {
     return (
@@ -136,16 +154,87 @@ function ReadingPane({
         </div>
       )}
 
-      <div className="reading-body">
-        {bodyLoading ? (
-          <div className="body-loading">
-            <div className="splash-spinner small" />
-            <span>Loading…</span>
+      <div className="reading-scroll">
+        <div className="reading-body">
+          {bodyLoading ? (
+            <div className="body-loading">
+              <div className="splash-spinner small" />
+              <span>Loading…</span>
+            </div>
+          ) : viewMode === "formatted" && hasHtml ? (
+            <iframe srcDoc={bodyContent} sandbox="allow-same-origin" className="email-iframe" title="email-body" />
+          ) : (
+            <pre className="email-plain">{bodyContent || "(no content)"}</pre>
+          )}
+        </div>
+
+        {/* Attachments */}
+        {!bodyLoading && emailBody && emailBody.attachments.length > 0 && (
+          <div className="attachments-section">
+            <div className="attachments-header">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66L9.41 17.41a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+              </svg>
+              {emailBody.attachments.length} ATTACHMENT{emailBody.attachments.length > 1 ? "S" : ""}
+            </div>
+            <div className="attachments-grid">
+              {emailBody.attachments.map(att => (
+                <div key={att.id} className="attachment-chip">
+                  <div className="attachment-icon">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#1a73e8" strokeWidth="2">
+                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                      <polyline points="14 2 14 8 20 8" />
+                    </svg>
+                  </div>
+                  <div className="attachment-info">
+                    <span className="attachment-name">{att.name}</span>
+                    <span className="attachment-size">{formatFileSize(att.size)}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
-        ) : viewMode === "formatted" && hasHtml ? (
-          <iframe srcDoc={bodyContent} sandbox="allow-same-origin" className="email-iframe" title="email-body" />
-        ) : (
-          <pre className="email-plain">{bodyContent || "(no content)"}</pre>
+        )}
+
+        {/* Thread */}
+        {thread && thread.length > 0 && (
+          <div className="thread-section">
+            <div className="thread-divider">
+              {thread.length} earlier message{thread.length > 1 ? "s" : ""} in this conversation
+            </div>
+            {[...thread].reverse().map(msg => {
+              const isExpanded = expandedThreadIds?.has(msg.id) ?? false;
+              const threadBody = threadBodies?.[msg.id];
+              return (
+                <div key={msg.id} className="thread-card" onClick={() => onExpandThread?.(msg.id)}>
+                  <div className="thread-card-header">
+                    <Avatar from={msg.from} size={32} />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
+                        <span className="thread-sender">{parseSender(msg.from).name}</span>
+                        <span className="email-date">{formatDate(msg.date)}</span>
+                      </div>
+                      {!isExpanded && <div className="thread-snippet">{msg.snippet}</div>}
+                    </div>
+                  </div>
+                  {isExpanded && (
+                    <div className="thread-card-body" onClick={e => e.stopPropagation()}>
+                      {threadBody === null ? (
+                        <div className="body-loading" style={{ padding: "12px 14px" }}>
+                          <div className="splash-spinner small" />
+                          <span>Loading…</span>
+                        </div>
+                      ) : threadBody ? (
+                        threadBody.html
+                          ? <iframe srcDoc={threadBody.html} sandbox="allow-same-origin" className="email-iframe" title="thread-body" />
+                          : <pre className="email-plain">{threadBody.plain || ""}</pre>
+                      ) : null}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         )}
       </div>
     </div>
@@ -355,12 +444,16 @@ function OutlookTab() {
   const [viewMode, setViewMode] = useState<"formatted" | "plain">("formatted");
   const [error, setError] = useState<string | null>(null);
   const [showCompose, setShowCompose] = useState(false);
+  const [thread, setThread] = useState<OutlookEmail[]>([]);
+  const [threadBodies, setThreadBodies] = useState<Record<string, EmailBody | null>>({});
+  const [expandedThreadIds, setExpandedThreadIds] = useState<Set<string>>(new Set());
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => { loadEmails(folder); }, [folder]);
 
   async function loadEmails(f: "inbox" | "sent") {
     setLoading(true); setError(null); setSelected(null); setEmailBody(null);
+    setThread([]); setThreadBodies({}); setExpandedThreadIds(new Set());
     try {
       const cmd = f === "sent" ? "fetch_outlook_sent_emails" : "fetch_outlook_emails";
       const result = await invoke<OutlookEmail[]>(cmd);
@@ -371,11 +464,36 @@ function OutlookTab() {
 
   async function openEmail(email: OutlookEmail) {
     setSelected(email); setEmailBody(null); setBodyLoading(true); setViewMode("formatted");
+    setThread([]); setThreadBodies({}); setExpandedThreadIds(new Set());
     try {
       const result = await invoke<EmailBody>("fetch_outlook_email_body", { messageId: email.id });
       setEmailBody(result);
     } catch (e) { setError(String(e)); }
     finally { setBodyLoading(false); }
+
+    if (email.conversation_id) {
+      try {
+        const msgs = await invoke<OutlookEmail[]>("fetch_outlook_thread", {
+          conversationId: email.conversation_id,
+        });
+        setThread(msgs.filter(m => m.id !== email.id));
+      } catch { /* thread is non-critical, silently ignore */ }
+    }
+  }
+
+  async function handleExpandThread(messageId: string) {
+    setExpandedThreadIds(prev => {
+      const next = new Set(prev);
+      if (next.has(messageId)) { next.delete(messageId); return next; }
+      next.add(messageId);
+      return next;
+    });
+    if (threadBodies[messageId] !== undefined) return;
+    setThreadBodies(prev => ({ ...prev, [messageId]: null }));
+    try {
+      const body = await invoke<EmailBody>("fetch_outlook_email_body", { messageId });
+      setThreadBodies(prev => ({ ...prev, [messageId]: body }));
+    } catch { /* ignore */ }
   }
 
   return (
@@ -460,7 +578,11 @@ function OutlookTab() {
             bodyLoading={bodyLoading}
             viewMode={viewMode}
             setViewMode={setViewMode}
-            onClose={() => { setSelected(null); setEmailBody(null); }}
+            onClose={() => { setSelected(null); setEmailBody(null); setThread([]); setThreadBodies({}); setExpandedThreadIds(new Set()); }}
+            thread={thread}
+            threadBodies={threadBodies}
+            expandedThreadIds={expandedThreadIds}
+            onExpandThread={handleExpandThread}
           />
         </main>
       </div>

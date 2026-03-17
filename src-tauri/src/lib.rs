@@ -49,10 +49,19 @@ pub struct EmailHeader {
     pub snippet: String,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+pub struct AttachmentInfo {
+    pub id: String,
+    pub name: String,
+    pub size: i64,
+    pub content_type: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct EmailBody {
     pub html: Option<String>,
     pub plain: Option<String>,
+    pub attachments: Vec<AttachmentInfo>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -63,6 +72,7 @@ pub struct OutlookEmail {
     pub date: String,
     pub snippet: String,
     pub is_read: bool,
+    pub conversation_id: String,
 }
 
 // ─── PKCE helpers ─────────────────────────────────────────────────────────────
@@ -424,7 +434,7 @@ async fn fetch_email_body(
     let plain = find_body(&msg["payload"], "text/plain")
         .or_else(|| msg["snippet"].as_str().map(|s| s.to_string()));
 
-    Ok(EmailBody { html, plain })
+    Ok(EmailBody { html, plain, attachments: vec![] })
 }
 
 // ─── Gmail: fetch sent emails ─────────────────────────────────────────────────
@@ -594,7 +604,7 @@ async fn fetch_outlook_sent_emails(
     let url = format!(
         "{}/users/{}/mailFolders/sentItems/messages\
          ?$top=50&$orderby=sentDateTime desc\
-         &$select=id,subject,from,toRecipients,sentDateTime,bodyPreview,isRead",
+         &$select=id,subject,from,toRecipients,sentDateTime,bodyPreview,isRead,conversationId",
         GRAPH_API_BASE, OUTLOOK_MAILBOX
     );
 
@@ -626,6 +636,7 @@ async fn fetch_outlook_sent_emails(
                 date: m["sentDateTime"].as_str().unwrap_or("").to_string(),
                 snippet: m["bodyPreview"].as_str().unwrap_or("").to_string(),
                 is_read: true,
+                conversation_id: m["conversationId"].as_str().unwrap_or("").to_string(),
             });
         }
     }
@@ -643,7 +654,7 @@ async fn fetch_outlook_emails(
         "{}/users/{}/messages\
          ?$top=999\
          &$orderby=receivedDateTime desc\
-         &$select=id,subject,from,receivedDateTime,bodyPreview,isRead",
+         &$select=id,subject,from,receivedDateTime,bodyPreview,isRead,conversationId",
         GRAPH_API_BASE, OUTLOOK_MAILBOX
     );
 
@@ -676,6 +687,7 @@ async fn fetch_outlook_emails(
                     date: m["receivedDateTime"].as_str().unwrap_or("").to_string(),
                     snippet: m["bodyPreview"].as_str().unwrap_or("").to_string(),
                     is_read: m["isRead"].as_bool().unwrap_or(true),
+                    conversation_id: m["conversationId"].as_str().unwrap_or("").to_string(),
                 });
             }
         }
@@ -698,9 +710,10 @@ async fn fetch_outlook_email_body(
     let token = get_graph_token(&state.http_client).await?;
 
     let resp: serde_json::Value = state.http_client
-        .get(format!("{}/users/{}/messages/{}?$select=body",
+        .get(format!("{}/users/{}/messages/{}",
             GRAPH_API_BASE, OUTLOOK_MAILBOX, message_id))
         .bearer_auth(&token)
+        .query(&[("$expand", "attachments")])
         .send().await.map_err(|e| e.to_string())?
         .json().await.map_err(|e| e.to_string())?;
 
@@ -708,22 +721,106 @@ async fn fetch_outlook_email_body(
         return Err(format!("Graph API error: {}", err));
     }
 
-    let content_type = resp["body"]["contentType"].as_str().unwrap_or("text");
-    let content = resp["body"]["content"].as_str().unwrap_or("").to_string();
+    // ── Process attachments ──────────────────────────────────────────────────
+    let mut file_attachments: Vec<AttachmentInfo> = Vec::new();
+    let mut inline_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
-    // Graph API sometimes returns contentType "text" for actual HTML.
-    // Detect HTML by inspecting the content itself.
-    let looks_like_html = content_type == "html"
+    if let Some(atts) = resp["attachments"].as_array() {
+        for att in atts {
+            let is_inline = att["isInline"].as_bool().unwrap_or(false);
+            let content_type = att["contentType"].as_str().unwrap_or("application/octet-stream").to_string();
+            let content_bytes = att["contentBytes"].as_str().unwrap_or("").to_string();
+            let raw_cid = att["contentId"].as_str().unwrap_or("").to_string();
+
+            if is_inline && !raw_cid.is_empty() && !content_bytes.is_empty() {
+                let data_url = format!("data:{};base64,{}", content_type, content_bytes);
+                // Store both with and without angle brackets
+                let clean_cid = raw_cid.trim_matches(|c| c == '<' || c == '>').to_string();
+                inline_map.insert(raw_cid, data_url.clone());
+                inline_map.insert(clean_cid, data_url);
+            } else if !is_inline {
+                let name = att["name"].as_str().unwrap_or("attachment").to_string();
+                if !name.is_empty() {
+                    file_attachments.push(AttachmentInfo {
+                        id: att["id"].as_str().unwrap_or("").to_string(),
+                        name,
+                        size: att["size"].as_i64().unwrap_or(0),
+                        content_type,
+                    });
+                }
+            }
+        }
+    }
+
+    let content_type_field = resp["body"]["contentType"].as_str().unwrap_or("text");
+    let mut content = resp["body"]["content"].as_str().unwrap_or("").to_string();
+
+    // Replace CID references with embedded data URIs
+    for (cid, data_url) in &inline_map {
+        content = content.replace(&format!("cid:{}", cid), data_url);
+    }
+
+    let looks_like_html = content_type_field == "html"
         || content.trim_start().starts_with("<!DOCTYPE")
         || content.trim_start().starts_with("<html")
         || content.trim_start().starts_with("<HTML")
         || (content.contains("</") && content.contains('<'));
 
     if looks_like_html {
-        Ok(EmailBody { html: Some(wrap_html_light(content)), plain: None })
+        Ok(EmailBody { html: Some(wrap_html_light(content)), plain: None, attachments: file_attachments })
     } else {
-        Ok(EmailBody { html: None, plain: Some(content) })
+        Ok(EmailBody { html: None, plain: Some(content), attachments: file_attachments })
     }
+}
+
+// ─── Outlook: fetch thread messages by conversationId ─────────────────────────
+
+#[tauri::command]
+async fn fetch_outlook_thread(
+    conversation_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<OutlookEmail>, String> {
+    let token = get_graph_token(&state.http_client).await?;
+    let filter = format!("conversationId eq '{}'", conversation_id);
+
+    let resp: serde_json::Value = state.http_client
+        .get(format!("{}/users/{}/messages", GRAPH_API_BASE, OUTLOOK_MAILBOX))
+        .bearer_auth(&token)
+        .query(&[
+            ("$filter", filter.as_str()),
+            ("$orderby", "receivedDateTime asc"),
+            ("$select", "id,subject,from,receivedDateTime,bodyPreview,isRead,conversationId"),
+            ("$top", "50"),
+        ])
+        .send().await.map_err(|e| e.to_string())?
+        .json().await.map_err(|e| e.to_string())?;
+
+    if let Some(err) = resp["error"]["message"].as_str() {
+        return Err(format!("Graph API error: {}", err));
+    }
+
+    let mut emails = Vec::new();
+    if let Some(messages) = resp["value"].as_array() {
+        for m in messages {
+            let from_name = m["from"]["emailAddress"]["name"].as_str().unwrap_or("");
+            let from_email = m["from"]["emailAddress"]["address"].as_str().unwrap_or("");
+            let from = if from_name.is_empty() {
+                from_email.to_string()
+            } else {
+                format!("{} <{}>", from_name, from_email)
+            };
+            emails.push(OutlookEmail {
+                id: m["id"].as_str().unwrap_or("").to_string(),
+                subject: m["subject"].as_str().unwrap_or("(no subject)").to_string(),
+                from,
+                date: m["receivedDateTime"].as_str().unwrap_or("").to_string(),
+                snippet: m["bodyPreview"].as_str().unwrap_or("").to_string(),
+                is_read: m["isRead"].as_bool().unwrap_or(true),
+                conversation_id: m["conversationId"].as_str().unwrap_or("").to_string(),
+            });
+        }
+    }
+    Ok(emails)
 }
 
 // ─── Injects a light-mode base style into HTML emails ─────────────────────────
@@ -774,6 +871,7 @@ pub fn run() {
             fetch_outlook_email_body,
             send_outlook_email,
             fetch_outlook_sent_emails,
+            fetch_outlook_thread,
             read_note,
             write_note,
         ])
