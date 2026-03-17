@@ -1,0 +1,496 @@
+import { useState, useEffect, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import type { EmailHeader, EmailBody, OutlookEmail } from "./types";
+import ComposeModal from "./ComposeModal";
+import "./App.css";
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+const AVATAR_COLORS = [
+  "#1a73e8", "#ea4335", "#34a853", "#f29900",
+  "#9334e6", "#e8710a", "#00897b", "#d93025",
+];
+
+function parseSender(from: string): { name: string; email: string } {
+  const match = from.match(/^(.*?)\s*<([^>]+)>/);
+  if (match) return { name: match[1].trim() || match[2], email: match[2] };
+  return { name: from, email: from };
+}
+
+function getInitials(raw: string): string {
+  const { name } = parseSender(raw);
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+  return (name[0] || "?").toUpperCase();
+}
+
+function getAvatarColor(raw: string): string {
+  const { name } = parseSender(raw);
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = name.charCodeAt(i) + ((h << 5) - h);
+  return AVATAR_COLORS[Math.abs(h) % AVATAR_COLORS.length];
+}
+
+function Avatar({ from, size = 36 }: { from: string; size?: number }) {
+  return (
+    <div
+      className="avatar"
+      style={{ width: size, height: size, background: getAvatarColor(from), fontSize: size * 0.38 }}
+    >
+      {getInitials(from)}
+    </div>
+  );
+}
+
+function formatDate(dateStr: string): string {
+  try {
+    const d = new Date(dateStr);
+    const now = new Date();
+    if (d.toDateString() === now.toDateString())
+      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    if (d.getFullYear() === now.getFullYear())
+      return d.toLocaleDateString([], { month: "short", day: "numeric" });
+    return d.toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
+  } catch {
+    return dateStr;
+  }
+}
+
+// ── Reading pane (shared between Gmail + Outlook) ────────────────────────────
+
+function ReadingPane({
+  selected,
+  emailBody,
+  bodyLoading,
+  viewMode,
+  setViewMode,
+  onClose,
+}: {
+  selected: { subject: string; from: string; date: string } | null;
+  emailBody: EmailBody | null;
+  bodyLoading: boolean;
+  viewMode: "formatted" | "plain";
+  setViewMode: (m: "formatted" | "plain") => void;
+  onClose: () => void;
+}) {
+  if (!selected) {
+    return (
+      <div className="reading-empty">
+        <svg width="80" height="80" viewBox="0 0 48 48" fill="none" opacity="0.12">
+          <rect width="48" height="48" rx="12" fill="#5f6368" />
+          <path d="M8 14h32v22H8V14z" fill="white" />
+          <path d="M8 14l16 13L40 14" stroke="#5f6368" strokeWidth="2.5" fill="none" />
+        </svg>
+        <p>Select an email to read</p>
+      </div>
+    );
+  }
+
+  const hasHtml = !!emailBody?.html;
+  const hasPlain = !!emailBody?.plain;
+  const bodyContent =
+    viewMode === "formatted"
+      ? emailBody?.html || emailBody?.plain || ""
+      : emailBody?.plain || emailBody?.html || "";
+
+  return (
+    <div className="reading-content">
+      <div className="reading-toolbar">
+        <button className="back-btn" onClick={onClose}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <path d="M19 12H5M12 5l-7 7 7 7" />
+          </svg>
+          Back
+        </button>
+      </div>
+
+      <h2 className="reading-subject">{selected.subject || "(no subject)"}</h2>
+
+      <div className="sender-card">
+        <Avatar from={selected.from} size={44} />
+        <div className="sender-info">
+          <div className="sender-name-row">
+            <strong className="sender-name">{parseSender(selected.from).name}</strong>
+            <span className="sender-email">&lt;{parseSender(selected.from).email}&gt;</span>
+          </div>
+          <div className="sender-meta">to me · {formatDate(selected.date)}</div>
+        </div>
+      </div>
+
+      <div className="reading-divider" />
+
+      {hasHtml && hasPlain && (
+        <div className="format-tabs">
+          <button
+            className={`format-tab${viewMode === "formatted" ? " active" : ""}`}
+            onClick={() => setViewMode("formatted")}
+          >
+            Formatted
+          </button>
+          <button
+            className={`format-tab${viewMode === "plain" ? " active" : ""}`}
+            onClick={() => setViewMode("plain")}
+          >
+            Plain text
+          </button>
+        </div>
+      )}
+
+      <div className="reading-body">
+        {bodyLoading ? (
+          <div className="body-loading">
+            <div className="splash-spinner small" />
+            <span>Loading…</span>
+          </div>
+        ) : viewMode === "formatted" && hasHtml ? (
+          <iframe srcDoc={bodyContent} sandbox="allow-same-origin" className="email-iframe" title="email-body" />
+        ) : (
+          <pre className="email-plain">{bodyContent || "(no content)"}</pre>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── Gmail tab ─────────────────────────────────────────────────────────────────
+
+function GmailTab() {
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [signingIn, setSigningIn] = useState(false);
+  const [emails, setEmails] = useState<EmailHeader[]>([]);
+  const [emailsLoading, setEmailsLoading] = useState(false);
+  const [selected, setSelected] = useState<EmailHeader | null>(null);
+  const [emailBody, setEmailBody] = useState<EmailBody | null>(null);
+  const [bodyLoading, setBodyLoading] = useState(false);
+  const [viewMode, setViewMode] = useState<"formatted" | "plain">("formatted");
+  const [error, setError] = useState<string | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    invoke<boolean>("get_auth_status")
+      .then((ok) => { setIsAuthenticated(ok); if (ok) loadEmails(); })
+      .catch((e) => setError(String(e)))
+      .finally(() => setAuthLoading(false));
+  }, []);
+
+  async function signIn() {
+    setSigningIn(true); setError(null);
+    try {
+      await invoke("authenticate");
+      setIsAuthenticated(true);
+      loadEmails();
+    } catch (e) { setError(String(e)); }
+    finally { setSigningIn(false); }
+  }
+
+  async function signOut() {
+    try {
+      await invoke("logout");
+      setIsAuthenticated(false);
+      setEmails([]); setSelected(null); setEmailBody(null); setError(null);
+    } catch (e) { setError(String(e)); }
+  }
+
+  async function loadEmails() {
+    setEmailsLoading(true); setError(null);
+    try {
+      const result = await invoke<EmailHeader[]>("fetch_emails");
+      setEmails(result);
+    } catch (e) { setError(String(e)); }
+    finally { setEmailsLoading(false); }
+  }
+
+  async function openEmail(email: EmailHeader) {
+    setSelected(email); setEmailBody(null); setBodyLoading(true); setViewMode("formatted");
+    try {
+      const result = await invoke<EmailBody>("fetch_email_body", { messageId: email.id });
+      setEmailBody(result);
+    } catch (e) { setError(String(e)); }
+    finally { setBodyLoading(false); }
+  }
+
+  if (authLoading) {
+    return <div className="tab-loading"><div className="splash-spinner" /></div>;
+  }
+
+  // Not signed in — show centered sign-in card
+  if (!isAuthenticated) {
+    return (
+      <div className="signin-screen">
+        <div className="signin-card">
+          <div className="signin-logo">
+            <svg width="52" height="52" viewBox="0 0 48 48" fill="none">
+              <rect width="48" height="48" rx="12" fill="#EA4335" />
+              <path d="M8 14h32v22H8V14z" fill="white" />
+              <path d="M8 14l16 13L40 14" stroke="#EA4335" strokeWidth="2.5" fill="none" />
+            </svg>
+          </div>
+          <h1 className="signin-title">Sign in to Gmail</h1>
+          <p className="signin-subtitle">Connect your Google account to read your inbox</p>
+          {error && (
+            <div className="signin-error">
+              <span>{error}</span>
+              <button className="icon-close" onClick={() => setError(null)}>✕</button>
+            </div>
+          )}
+          <button className="signin-btn" onClick={signIn} disabled={signingIn}>
+            <svg width="18" height="18" viewBox="0 0 48 48">
+              <path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.2l6.8-6.8C35.8 2.5 30.3 0 24 0 14.6 0 6.6 5.4 2.7 13.3l7.9 6.1C12.5 13.1 17.8 9.5 24 9.5z" />
+              <path fill="#34A853" d="M46.1 24.5c0-1.6-.1-3.1-.4-4.5H24v8.5h12.4c-.5 2.8-2.1 5.2-4.5 6.8l7 5.4C42.9 37 46.1 31.2 46.1 24.5z" />
+              <path fill="#FBBC05" d="M10.6 28.6A14.6 14.6 0 0 1 9.5 24c0-1.6.3-3.1.7-4.6L2.3 13.3A24 24 0 0 0 0 24c0 3.9.9 7.5 2.7 10.7l7.9-6.1z" />
+              <path fill="#4285F4" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7-5.4c-2.1 1.4-4.8 2.2-8.9 2.2-6.2 0-11.5-3.6-13.4-9.4l-7.9 6.1C6.6 42.6 14.6 48 24 48z" />
+            </svg>
+            {signingIn ? "Opening browser…" : "Sign in with Google"}
+          </button>
+          <p className="signin-hint">Your browser will open for secure Google authentication</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="tab-content">
+      {error && (
+        <div className="error-bar">
+          <span>{error}</span>
+          <button onClick={() => setError(null)}>✕</button>
+        </div>
+      )}
+      <div className="main-layout">
+        <aside className="email-list" ref={listRef}>
+          <div className="email-list-header">
+            <span className="inbox-label">Inbox</span>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {emails.length > 0 && <span className="inbox-count">{emails.length}</span>}
+              <button className="btn-outline small" onClick={loadEmails} disabled={emailsLoading}>
+                {emailsLoading ? "…" : "Refresh"}
+              </button>
+              <button className="btn-signout small" onClick={signOut}>Sign out</button>
+            </div>
+          </div>
+          {emailsLoading ? (
+            <div className="list-placeholder"><div className="splash-spinner small" /></div>
+          ) : emails.length === 0 ? (
+            <div className="list-placeholder">No emails found</div>
+          ) : (
+            emails.map((email) => (
+              <div
+                key={email.id}
+                className={`email-item${selected?.id === email.id ? " active" : ""}`}
+                onClick={() => openEmail(email)}
+              >
+                <Avatar from={email.from} size={40} />
+                <div className="email-item-body">
+                  <div className="email-item-row1">
+                    <span className="email-sender">{parseSender(email.from).name}</span>
+                    <span className="email-date">{formatDate(email.date)}</span>
+                  </div>
+                  <div className="email-subject">{email.subject || "(no subject)"}</div>
+                  <div className="email-snippet">{email.snippet}</div>
+                </div>
+              </div>
+            ))
+          )}
+        </aside>
+
+        <main className="reading-pane">
+          <ReadingPane
+            selected={selected}
+            emailBody={emailBody}
+            bodyLoading={bodyLoading}
+            viewMode={viewMode}
+            setViewMode={setViewMode}
+            onClose={() => { setSelected(null); setEmailBody(null); }}
+          />
+        </main>
+      </div>
+    </div>
+  );
+}
+
+// ── Outlook tab ───────────────────────────────────────────────────────────────
+
+function OutlookTab() {
+  const [folder, setFolder] = useState<"inbox" | "sent">("inbox");
+  const [emails, setEmails] = useState<OutlookEmail[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [selected, setSelected] = useState<OutlookEmail | null>(null);
+  const [emailBody, setEmailBody] = useState<EmailBody | null>(null);
+  const [bodyLoading, setBodyLoading] = useState(false);
+  const [viewMode, setViewMode] = useState<"formatted" | "plain">("formatted");
+  const [error, setError] = useState<string | null>(null);
+  const [showCompose, setShowCompose] = useState(false);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => { loadEmails(folder); }, [folder]);
+
+  async function loadEmails(f: "inbox" | "sent") {
+    setLoading(true); setError(null); setSelected(null); setEmailBody(null);
+    try {
+      const cmd = f === "sent" ? "fetch_outlook_sent_emails" : "fetch_outlook_emails";
+      const result = await invoke<OutlookEmail[]>(cmd);
+      setEmails(result);
+    } catch (e) { setError(String(e)); }
+    finally { setLoading(false); }
+  }
+
+  async function openEmail(email: OutlookEmail) {
+    setSelected(email); setEmailBody(null); setBodyLoading(true); setViewMode("formatted");
+    try {
+      const result = await invoke<EmailBody>("fetch_outlook_email_body", { messageId: email.id });
+      setEmailBody(result);
+    } catch (e) { setError(String(e)); }
+    finally { setBodyLoading(false); }
+  }
+
+  return (
+    <div className="tab-content">
+      {error && (
+        <div className="error-bar">
+          <span>{error}</span>
+          <button onClick={() => setError(null)}>✕</button>
+        </div>
+      )}
+      <div className="main-layout">
+        <aside className="email-list" ref={listRef}>
+          <div className="email-list-header">
+            <span className="inbox-label">
+              <span className="outlook-dot" />
+              agentzeusacs@ie.gt.com
+            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <button className="btn-outline small" onClick={() => loadEmails(folder)} disabled={loading}>
+                {loading ? "…" : "Refresh"}
+              </button>
+              <button className="btn-compose" onClick={() => setShowCompose(true)}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                  <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                  <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                </svg>
+                Compose
+              </button>
+            </div>
+          </div>
+
+          {/* Folder tabs */}
+          <div style={{ display: "flex", gap: 6, padding: "8px 12px", borderBottom: "1px solid #e0e0e0" }}>
+            <button
+              className={`btn-folder${folder === "inbox" ? " active" : ""}`}
+              onClick={() => setFolder("inbox")}
+            >
+              Inbox
+            </button>
+            <button
+              className={`btn-folder${folder === "sent" ? " active" : ""}`}
+              onClick={() => setFolder("sent")}
+            >
+              Sent
+            </button>
+          </div>
+
+          {loading ? (
+            <div className="list-placeholder"><div className="splash-spinner small" /></div>
+          ) : emails.length === 0 ? (
+            <div className="list-placeholder">No emails found</div>
+          ) : (
+            emails.map((email) => (
+              <div
+                key={email.id}
+                className={`email-item${selected?.id === email.id ? " active" : ""}${!email.is_read ? " unread" : ""}`}
+                onClick={() => openEmail(email)}
+              >
+                <Avatar from={email.from} size={40} />
+                <div className="email-item-body">
+                  <div className="email-item-row1">
+                    <span className={`email-sender${!email.is_read ? " bold" : ""}`}>
+                      {folder === "sent" ? "To: " : ""}{parseSender(email.from).name}
+                    </span>
+                    <span className="email-date">{formatDate(email.date)}</span>
+                  </div>
+                  <div className={`email-subject${!email.is_read ? " bold" : ""}`}>
+                    {email.subject || "(no subject)"}
+                  </div>
+                  <div className="email-snippet">{email.snippet}</div>
+                </div>
+                {!email.is_read && <div className="unread-dot" />}
+              </div>
+            ))
+          )}
+        </aside>
+
+        <main className="reading-pane">
+          <ReadingPane
+            selected={selected}
+            emailBody={emailBody}
+            bodyLoading={bodyLoading}
+            viewMode={viewMode}
+            setViewMode={setViewMode}
+            onClose={() => { setSelected(null); setEmailBody(null); }}
+          />
+        </main>
+      </div>
+
+      {showCompose && (
+        <ComposeModal onClose={() => setShowCompose(false)} />
+      )}
+    </div>
+  );
+}
+
+// ── Root App ──────────────────────────────────────────────────────────────────
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<"gmail" | "outlook">("outlook");
+
+  return (
+    <div className="app">
+      <header className="app-header">
+        <div className="app-header-left">
+          {activeTab === "gmail" ? (
+            <svg width="22" height="22" viewBox="0 0 48 48" fill="none">
+              <rect width="48" height="48" rx="8" fill="#EA4335" />
+              <path d="M8 14h32v22H8V14z" fill="white" />
+              <path d="M8 14l16 13L40 14" stroke="#EA4335" strokeWidth="2" fill="none" />
+            </svg>
+          ) : (
+            <svg width="22" height="22" viewBox="0 0 48 48" fill="none">
+              <rect width="48" height="48" rx="8" fill="#0078D4" />
+              <path d="M8 14h32v22H8V14z" fill="white" />
+              <path d="M8 14l16 13L40 14" stroke="#0078D4" strokeWidth="2" fill="none" />
+            </svg>
+          )}
+          <span className="app-title">Mail Desktop</span>
+        </div>
+
+        {/* Tab switcher */}
+        <div className="tab-bar">
+          <button
+            className={`tab-btn${activeTab === "outlook" ? " active" : ""}`}
+            onClick={() => setActiveTab("outlook")}
+          >
+            <svg width="14" height="14" viewBox="0 0 48 48" fill="none">
+              <rect width="48" height="48" rx="4" fill={activeTab === "outlook" ? "#0078D4" : "#9aa0a6"} />
+              <path d="M8 14h32v22H8V14z" fill="white" />
+              <path d="M8 14l16 13L40 14" stroke={activeTab === "outlook" ? "#0078D4" : "#9aa0a6"} strokeWidth="2" fill="none" />
+            </svg>
+            Outlook
+          </button>
+          <button
+            className={`tab-btn${activeTab === "gmail" ? " active" : ""}`}
+            onClick={() => setActiveTab("gmail")}
+          >
+            <svg width="14" height="14" viewBox="0 0 48 48" fill="none">
+              <rect width="48" height="48" rx="4" fill={activeTab === "gmail" ? "#EA4335" : "#9aa0a6"} />
+              <path d="M8 14h32v22H8V14z" fill="white" />
+              <path d="M8 14l16 13L40 14" stroke={activeTab === "gmail" ? "#EA4335" : "#9aa0a6"} strokeWidth="2" fill="none" />
+            </svg>
+            Gmail
+          </button>
+        </div>
+      </header>
+
+      {activeTab === "outlook" ? <OutlookTab /> : <GmailTab />}
+    </div>
+  );
+}
