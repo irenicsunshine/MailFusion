@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 interface ComposeModalProps {
   onClose: () => void;
+  provider?: "gmail" | "outlook";
   defaultTo?: string;
   defaultSubject?: string;
   defaultBody?: string;
@@ -12,6 +13,7 @@ type SendState = "idle" | "sending" | "sent" | "error";
 
 export default function ComposeModal({
   onClose,
+  provider = "outlook",
   defaultTo = "",
   defaultSubject = "",
   defaultBody = "",
@@ -56,7 +58,8 @@ export default function ComposeModal({
     setErrorMsg("");
 
     try {
-      await invoke("send_outlook_email", {
+      const cmd = provider === "gmail" ? "send_gmail_email" : "send_outlook_email";
+      await invoke(cmd, {
         to: to.trim(),
         subject: subject.trim(),
         body: bodyHtml,
@@ -94,12 +97,20 @@ export default function ComposeModal({
         {/* ── Title bar ── */}
         <div className="compose-titlebar">
           <div className="compose-titlebar-left">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-              <rect width="24" height="24" rx="3" fill="#0078D4" />
-              <ellipse cx="9" cy="12" rx="4" ry="5" fill="white" />
-              <ellipse cx="9" cy="12" rx="2.5" ry="3.5" fill="#0078D4" />
-              <rect x="13" y="8" width="9" height="8" rx="1" fill="#50D9FF" opacity="0.9" />
-            </svg>
+            {provider === "gmail" ? (
+              <svg width="14" height="14" viewBox="0 0 48 48" fill="none">
+                <rect width="48" height="48" rx="4" fill="#EA4335" />
+                <path d="M8 14h32v22H8V14z" fill="white" />
+                <path d="M8 14l16 13L40 14" stroke="#EA4335" strokeWidth="2.5" fill="none" />
+              </svg>
+            ) : (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+                <rect width="24" height="24" rx="3" fill="#0078D4" />
+                <ellipse cx="9" cy="12" rx="4" ry="5" fill="white" />
+                <ellipse cx="9" cy="12" rx="2.5" ry="3.5" fill="#0078D4" />
+                <rect x="13" y="8" width="9" height="8" rx="1" fill="#50D9FF" opacity="0.9" />
+              </svg>
+            )}
             <span>New Message</span>
           </div>
           <div className="compose-titlebar-right">

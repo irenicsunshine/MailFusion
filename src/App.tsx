@@ -158,6 +158,7 @@ function GmailTab() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
   const [signingIn, setSigningIn] = useState(false);
+  const [folder, setFolder] = useState<"inbox" | "sent">("inbox");
   const [emails, setEmails] = useState<EmailHeader[]>([]);
   const [emailsLoading, setEmailsLoading] = useState(false);
   const [selected, setSelected] = useState<EmailHeader | null>(null);
@@ -165,21 +166,26 @@ function GmailTab() {
   const [bodyLoading, setBodyLoading] = useState(false);
   const [viewMode, setViewMode] = useState<"formatted" | "plain">("formatted");
   const [error, setError] = useState<string | null>(null);
+  const [showCompose, setShowCompose] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     invoke<boolean>("get_auth_status")
-      .then((ok) => { setIsAuthenticated(ok); if (ok) loadEmails(); })
+      .then((ok) => { setIsAuthenticated(ok); if (ok) loadEmails("inbox"); })
       .catch((e) => setError(String(e)))
       .finally(() => setAuthLoading(false));
   }, []);
+
+  useEffect(() => {
+    if (isAuthenticated) loadEmails(folder);
+  }, [folder]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function signIn() {
     setSigningIn(true); setError(null);
     try {
       await invoke("authenticate");
       setIsAuthenticated(true);
-      loadEmails();
+      loadEmails("inbox");
     } catch (e) { setError(String(e)); }
     finally { setSigningIn(false); }
   }
@@ -192,10 +198,11 @@ function GmailTab() {
     } catch (e) { setError(String(e)); }
   }
 
-  async function loadEmails() {
-    setEmailsLoading(true); setError(null);
+  async function loadEmails(f: "inbox" | "sent") {
+    setEmailsLoading(true); setError(null); setSelected(null); setEmailBody(null);
     try {
-      const result = await invoke<EmailHeader[]>("fetch_emails");
+      const cmd = f === "sent" ? "fetch_gmail_sent_emails" : "fetch_emails";
+      const result = await invoke<EmailHeader[]>(cmd);
       setEmails(result);
     } catch (e) { setError(String(e)); }
     finally { setEmailsLoading(false); }
@@ -260,14 +267,37 @@ function GmailTab() {
       <div className="main-layout">
         <aside className="email-list" ref={listRef}>
           <div className="email-list-header">
-            <span className="inbox-label">Inbox</span>
+            <span className="inbox-label">Gmail</span>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               {emails.length > 0 && <span className="inbox-count">{emails.length}</span>}
-              <button className="btn-outline small" onClick={loadEmails} disabled={emailsLoading}>
+              <button className="btn-outline small" onClick={() => loadEmails(folder)} disabled={emailsLoading}>
                 {emailsLoading ? "…" : "Refresh"}
+              </button>
+              <button className="btn-compose" onClick={() => setShowCompose(true)}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                  <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                  <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                </svg>
+                Compose
               </button>
               <button className="btn-signout small" onClick={signOut}>Sign out</button>
             </div>
+          </div>
+
+          {/* Folder tabs */}
+          <div style={{ display: "flex", gap: 6, padding: "8px 12px", borderBottom: "1px solid #e0e0e0" }}>
+            <button
+              className={`btn-folder${folder === "inbox" ? " active" : ""}`}
+              onClick={() => setFolder("inbox")}
+            >
+              Inbox
+            </button>
+            <button
+              className={`btn-folder${folder === "sent" ? " active" : ""}`}
+              onClick={() => setFolder("sent")}
+            >
+              Sent
+            </button>
           </div>
           {emailsLoading ? (
             <div className="list-placeholder"><div className="splash-spinner small" /></div>
@@ -283,7 +313,7 @@ function GmailTab() {
                 <Avatar from={email.from} size={40} />
                 <div className="email-item-body">
                   <div className="email-item-row1">
-                    <span className="email-sender">{parseSender(email.from).name}</span>
+                    <span className="email-sender">{folder === "sent" ? "To: " : ""}{parseSender(email.from).name}</span>
                     <span className="email-date">{formatDate(email.date)}</span>
                   </div>
                   <div className="email-subject">{email.subject || "(no subject)"}</div>
@@ -305,6 +335,10 @@ function GmailTab() {
           />
         </main>
       </div>
+
+      {showCompose && (
+        <ComposeModal provider="gmail" onClose={() => setShowCompose(false)} />
+      )}
     </div>
   );
 }

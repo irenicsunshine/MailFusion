@@ -15,7 +15,7 @@ const CLIENT_SECRET: &str = env!("GOOGLE_CLIENT_SECRET");
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GMAIL_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1";
-const SCOPES: &str = "https://www.googleapis.com/auth/gmail.readonly";
+const SCOPES: &str = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send";
 
 // ─── Microsoft Graph constants ────────────────────────────────────────────────
 const AZURE_TENANT_ID: &str = env!("AZURE_TENANT_ID");
@@ -427,6 +427,122 @@ async fn fetch_email_body(
     Ok(EmailBody { html, plain })
 }
 
+// ─── Gmail: fetch sent emails ─────────────────────────────────────────────────
+
+#[tauri::command]
+async fn fetch_gmail_sent_emails(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<Vec<EmailHeader>, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let token = get_valid_token(&state, &dir).await?;
+
+    let mut all_ids: Vec<String> = Vec::new();
+    let mut page_token: Option<String> = None;
+
+    loop {
+        let mut req = state.http_client
+            .get(format!("{}/users/me/messages", GMAIL_API_BASE))
+            .bearer_auth(&token)
+            .query(&[("labelIds", "SENT"), ("maxResults", "500")]);
+
+        if let Some(ref pt) = page_token {
+            req = req.query(&[("pageToken", pt.as_str())]);
+        }
+
+        let resp: serde_json::Value = req
+            .send().await.map_err(|e| e.to_string())?
+            .json().await.map_err(|e| e.to_string())?;
+
+        if let Some(msgs) = resp["messages"].as_array() {
+            for m in msgs {
+                if let Some(id) = m["id"].as_str() {
+                    all_ids.push(id.to_string());
+                }
+            }
+        }
+
+        match resp["nextPageToken"].as_str() {
+            Some(pt) => page_token = Some(pt.to_string()),
+            None => break,
+        }
+    }
+
+    let mut emails: Vec<EmailHeader> = Vec::with_capacity(all_ids.len());
+
+    for chunk in all_ids.chunks(50) {
+        let mut set = tokio::task::JoinSet::new();
+        for id in chunk {
+            let client = state.http_client.clone();
+            let tok = token.clone();
+            let id = id.clone();
+            set.spawn(async move { fetch_gmail_metadata(client, tok, id).await });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok(Ok(email)) = res {
+                emails.push(email);
+            }
+        }
+    }
+
+    emails.sort_by(|a, b| {
+        let da = chrono::DateTime::parse_from_rfc2822(&a.date)
+            .or_else(|_| chrono::DateTime::parse_from_rfc3339(&a.date))
+            .map(|d| d.timestamp())
+            .unwrap_or(0);
+        let db = chrono::DateTime::parse_from_rfc2822(&b.date)
+            .or_else(|_| chrono::DateTime::parse_from_rfc3339(&b.date))
+            .map(|d| d.timestamp())
+            .unwrap_or(0);
+        db.cmp(&da)
+    });
+
+    Ok(emails)
+}
+
+// ─── Gmail: send email ────────────────────────────────────────────────────────
+
+#[tauri::command]
+async fn send_gmail_email(
+    to: String,
+    subject: String,
+    body: String,
+    cc: Option<String>,
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let token = get_valid_token(&state, &dir).await?;
+
+    let mut raw = format!(
+        "To: {}\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\n",
+        to, subject
+    );
+    if let Some(ref cc_addr) = cc {
+        if !cc_addr.trim().is_empty() {
+            raw.push_str(&format!("Cc: {}\r\n", cc_addr.trim()));
+        }
+    }
+    raw.push_str(&format!("\r\n{}", body));
+
+    let encoded = general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes());
+
+    let resp = state.http_client
+        .post(format!("{}/users/me/messages/send", GMAIL_API_BASE))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "raw": encoded }))
+        .send().await.map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        let err: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        return Err(format!(
+            "Send failed: {}",
+            err["error"]["message"].as_str().unwrap_or("Unknown error")
+        ));
+    }
+    Ok(())
+}
+
 // ─── Outlook commands ─────────────────────────────────────────────────────────
 
 #[tauri::command]
@@ -651,7 +767,9 @@ pub fn run() {
             get_auth_status,
             logout,
             fetch_emails,
+            fetch_gmail_sent_emails,
             fetch_email_body,
+            send_gmail_email,
             fetch_outlook_emails,
             fetch_outlook_email_body,
             send_outlook_email,
