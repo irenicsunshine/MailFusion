@@ -4,6 +4,7 @@ export interface EmailHeader {
   from: string;
   date: string;
   snippet: string;
+  is_read: boolean;
 }
 
 export interface Attachment {

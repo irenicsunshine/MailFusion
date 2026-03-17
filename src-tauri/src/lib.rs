@@ -15,7 +15,7 @@ const CLIENT_SECRET: &str = env!("GOOGLE_CLIENT_SECRET");
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GMAIL_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1";
-const SCOPES: &str = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send";
+const SCOPES: &str = "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send";
 
 // ─── Microsoft Graph constants ────────────────────────────────────────────────
 const AZURE_TENANT_ID: &str = env!("AZURE_TENANT_ID");
@@ -47,6 +47,7 @@ pub struct EmailHeader {
     pub from: String,
     pub date: String,
     pub snippet: String,
+    pub is_read: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -210,12 +211,19 @@ async fn fetch_gmail_metadata(
             .unwrap_or("").to_string()
     };
 
+    let label_ids: Vec<&str> = msg["labelIds"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let is_read = !label_ids.contains(&"UNREAD");
+
     Ok(EmailHeader {
         id,
         subject: get("Subject"),
         from: get("From"),
         date: get("Date"),
         snippet: msg["snippet"].as_str().unwrap_or("").to_string(),
+        is_read,
     })
 }
 
@@ -435,6 +443,40 @@ async fn fetch_email_body(
         .or_else(|| msg["snippet"].as_str().map(|s| s.to_string()));
 
     Ok(EmailBody { html, plain, attachments: vec![] })
+}
+
+// ─── Gmail: mark email read / unread ─────────────────────────────────────────
+
+#[tauri::command]
+async fn mark_gmail_email_read(
+    message_id: String,
+    is_read: bool,
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let token = get_valid_token(&state, &dir).await?;
+
+    let body = if is_read {
+        serde_json::json!({ "removeLabelIds": ["UNREAD"] })
+    } else {
+        serde_json::json!({ "addLabelIds": ["UNREAD"] })
+    };
+
+    let resp = state.http_client
+        .post(format!("{}/users/me/messages/{}/modify", GMAIL_API_BASE, message_id))
+        .bearer_auth(&token)
+        .json(&body)
+        .send().await.map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        let err: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        return Err(format!(
+            "Mark read failed: {}",
+            err["error"]["message"].as_str().unwrap_or("Unknown error")
+        ));
+    }
+    Ok(())
 }
 
 // ─── Gmail: fetch sent emails ─────────────────────────────────────────────────
@@ -773,6 +815,32 @@ async fn fetch_outlook_email_body(
     }
 }
 
+// ─── Outlook: mark email read / unread ───────────────────────────────────────
+
+#[tauri::command]
+async fn mark_outlook_email_read(
+    message_id: String,
+    is_read: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let token = get_graph_token(&state.http_client).await?;
+
+    let resp = state.http_client
+        .patch(format!("{}/users/{}/messages/{}", GRAPH_API_BASE, OUTLOOK_MAILBOX, message_id))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "isRead": is_read }))
+        .send().await.map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        let err: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        return Err(format!(
+            "Mark read failed: {}",
+            err["error"]["message"].as_str().unwrap_or("Unknown error")
+        ));
+    }
+    Ok(())
+}
+
 // ─── Outlook: fetch thread messages by conversationId ─────────────────────────
 
 #[tauri::command]
@@ -866,12 +934,14 @@ pub fn run() {
             fetch_emails,
             fetch_gmail_sent_emails,
             fetch_email_body,
+            mark_gmail_email_read,
             send_gmail_email,
             fetch_outlook_emails,
             fetch_outlook_email_body,
             send_outlook_email,
             fetch_outlook_sent_emails,
             fetch_outlook_thread,
+            mark_outlook_email_read,
             read_note,
             write_note,
         ])

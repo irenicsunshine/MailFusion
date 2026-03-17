@@ -79,6 +79,8 @@ function ReadingPane({
   threadBodies,
   expandedThreadIds,
   onExpandThread,
+  isRead,
+  onToggleRead,
 }: {
   selected: { subject: string; from: string; date: string } | null;
   emailBody: EmailBody | null;
@@ -90,6 +92,8 @@ function ReadingPane({
   threadBodies?: Record<string, EmailBody | null>;
   expandedThreadIds?: Set<string>;
   onExpandThread?: (id: string) => void;
+  isRead?: boolean;
+  onToggleRead?: () => void;
 }) {
   if (!selected) {
     return (
@@ -114,12 +118,50 @@ function ReadingPane({
   return (
     <div className="reading-content">
       <div className="reading-toolbar">
-        <button className="back-btn" onClick={onClose}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="M19 12H5M12 5l-7 7 7 7" />
-          </svg>
-          Back
-        </button>
+        <div className="toolbar-left">
+          <button className="toolbar-icon-btn" onClick={onClose} title="Back">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M19 12H5M12 5l-7 7 7 7" />
+            </svg>
+          </button>
+        </div>
+        <div className="toolbar-right">
+          {/* Archive (dummy) */}
+          <button className="toolbar-icon-btn" title="Archive">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <polyline points="21 8 21 21 3 21 3 8" />
+              <rect x="1" y="3" width="22" height="5" />
+              <line x1="10" y1="12" x2="14" y2="12" />
+            </svg>
+          </button>
+          {/* Delete (dummy) */}
+          <button className="toolbar-icon-btn" title="Delete">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <polyline points="3 6 5 6 21 6" />
+              <path d="M19 6l-1 14H6L5 6M10 11v6M14 11v6M9 6V4h6v2" />
+            </svg>
+          </button>
+          {/* Mark read / unread */}
+          {onToggleRead !== undefined && (
+            <button className="toolbar-icon-btn" onClick={onToggleRead}
+              title={isRead ? "Mark as unread" : "Mark as read"}>
+              {isRead ? (
+                /* Email is read — show closed envelope to mark as unread */
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <rect x="2" y="5" width="20" height="14" rx="2" />
+                  <polyline points="2,5 12,13 22,5" />
+                </svg>
+              ) : (
+                /* Email is unread — show open envelope to mark as read */
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M22 10V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v4" />
+                  <path d="M2 10l10 7 10-7" />
+                  <rect x="2" y="10" width="20" height="9" rx="1" />
+                </svg>
+              )}
+            </button>
+          )}
+        </div>
       </div>
 
       <h2 className="reading-subject">{selected.subject || "(no subject)"}</h2>
@@ -304,6 +346,26 @@ function GmailTab() {
       setEmailBody(result);
     } catch (e) { setError(String(e)); }
     finally { setBodyLoading(false); }
+
+    // Auto mark as read on open
+    if (!email.is_read) {
+      invoke("mark_gmail_email_read", { messageId: email.id, isRead: true })
+        .then(() => {
+          setEmails(prev => prev.map(e => e.id === email.id ? { ...e, is_read: true } : e));
+          setSelected(prev => prev ? { ...prev, is_read: true } : prev);
+        })
+        .catch(() => {});
+    }
+  }
+
+  async function handleToggleReadGmail() {
+    if (!selected) return;
+    const newIsRead = !selected.is_read;
+    try {
+      await invoke("mark_gmail_email_read", { messageId: selected.id, isRead: newIsRead });
+      setEmails(prev => prev.map(e => e.id === selected.id ? { ...e, is_read: newIsRead } : e));
+      setSelected(prev => prev ? { ...prev, is_read: newIsRead } : prev);
+    } catch (e) { setError(String(e)); }
   }
 
   if (authLoading) {
@@ -356,9 +418,11 @@ function GmailTab() {
       <div className="main-layout">
         <aside className="email-list" ref={listRef}>
           <div className="email-list-header">
-            <span className="inbox-label">Gmail</span>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div className="header-row1">
+              <span className="inbox-label">Gmail</span>
               {emails.length > 0 && <span className="inbox-count">{emails.length}</span>}
+            </div>
+            <div className="header-row2">
               <button className="btn-outline small" onClick={() => loadEmails(folder)} disabled={emailsLoading}>
                 {emailsLoading ? "…" : "Refresh"}
               </button>
@@ -396,18 +460,21 @@ function GmailTab() {
             emails.map((email) => (
               <div
                 key={email.id}
-                className={`email-item${selected?.id === email.id ? " active" : ""}`}
+                className={`email-item${selected?.id === email.id ? " active" : ""}${!email.is_read ? " unread" : ""}`}
                 onClick={() => openEmail(email)}
               >
                 <Avatar from={email.from} size={40} />
                 <div className="email-item-body">
                   <div className="email-item-row1">
-                    <span className="email-sender">{folder === "sent" ? "To: " : ""}{parseSender(email.from).name}</span>
+                    <span className={`email-sender${!email.is_read ? " bold" : ""}`}>
+                      {folder === "sent" ? "To: " : ""}{parseSender(email.from).name}
+                    </span>
                     <span className="email-date">{formatDate(email.date)}</span>
                   </div>
-                  <div className="email-subject">{email.subject || "(no subject)"}</div>
+                  <div className={`email-subject${!email.is_read ? " bold" : ""}`}>{email.subject || "(no subject)"}</div>
                   <div className="email-snippet">{email.snippet}</div>
                 </div>
+                {!email.is_read && <div className="unread-dot" />}
               </div>
             ))
           )}
@@ -421,6 +488,8 @@ function GmailTab() {
             viewMode={viewMode}
             setViewMode={setViewMode}
             onClose={() => { setSelected(null); setEmailBody(null); }}
+            isRead={selected?.is_read}
+            onToggleRead={handleToggleReadGmail}
           />
         </main>
       </div>
@@ -471,6 +540,16 @@ function OutlookTab() {
     } catch (e) { setError(String(e)); }
     finally { setBodyLoading(false); }
 
+    // Auto mark as read on open
+    if (!email.is_read) {
+      invoke("mark_outlook_email_read", { messageId: email.id, isRead: true })
+        .then(() => {
+          setEmails(prev => prev.map(e => e.id === email.id ? { ...e, is_read: true } : e));
+          setSelected(prev => prev ? { ...prev, is_read: true } : prev);
+        })
+        .catch(() => {});
+    }
+
     if (email.conversation_id) {
       try {
         const msgs = await invoke<OutlookEmail[]>("fetch_outlook_thread", {
@@ -479,6 +558,16 @@ function OutlookTab() {
         setThread(msgs.filter(m => m.id !== email.id));
       } catch { /* thread is non-critical, silently ignore */ }
     }
+  }
+
+  async function handleToggleRead() {
+    if (!selected) return;
+    const newIsRead = !selected.is_read;
+    try {
+      await invoke("mark_outlook_email_read", { messageId: selected.id, isRead: newIsRead });
+      setEmails(prev => prev.map(e => e.id === selected.id ? { ...e, is_read: newIsRead } : e));
+      setSelected(prev => prev ? { ...prev, is_read: newIsRead } : prev);
+    } catch (e) { setError(String(e)); }
   }
 
   async function handleExpandThread(messageId: string) {
@@ -507,11 +596,13 @@ function OutlookTab() {
       <div className="main-layout">
         <aside className="email-list" ref={listRef}>
           <div className="email-list-header">
-            <span className="inbox-label">
-              <span className="outlook-dot" />
-              agentzeusacs@ie.gt.com
-            </span>
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <div className="header-row1">
+              <span className="inbox-label">
+                <span className="outlook-dot" />
+                agentzeusacs@ie.gt.com
+              </span>
+            </div>
+            <div className="header-row2">
               <button className="btn-outline small" onClick={() => loadEmails(folder)} disabled={loading}>
                 {loading ? "…" : "Refresh"}
               </button>
@@ -583,6 +674,8 @@ function OutlookTab() {
             threadBodies={threadBodies}
             expandedThreadIds={expandedThreadIds}
             onExpandThread={handleExpandThread}
+            isRead={selected?.is_read}
+            onToggleRead={handleToggleRead}
           />
         </main>
       </div>
