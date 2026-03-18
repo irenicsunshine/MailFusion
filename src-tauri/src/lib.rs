@@ -5,7 +5,6 @@ use base64::{engine::general_purpose, Engine as _};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::Manager;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -15,7 +14,10 @@ const CLIENT_SECRET: &str = env!("GOOGLE_CLIENT_SECRET");
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GMAIL_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1";
-const SCOPES: &str = "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send";
+const SCOPES: &str =
+    "https://www.googleapis.com/auth/gmail.modify \
+     https://www.googleapis.com/auth/gmail.send \
+     https://www.googleapis.com/auth/userinfo.email";
 
 // ─── Microsoft Graph constants ────────────────────────────────────────────────
 const AZURE_TENANT_ID: &str = env!("AZURE_TENANT_ID");
@@ -23,6 +25,9 @@ const AZURE_CLIENT_ID: &str = env!("AZURE_CLIENT_ID");
 const AZURE_CLIENT_SECRET: &str = env!("AZURE_CLIENT_SECRET");
 const DEFAULT_MAILBOX: &str = "agentzeusacs@ie.gt.com";
 const GRAPH_API_BASE: &str = "https://graph.microsoft.com/v1.0";
+
+// ─── Keyring / accounts-list constants ────────────────────────────────────────
+const KEYRING_SERVICE: &str = "mailfusion";
 
 // ─── App state ────────────────────────────────────────────────────────────────
 
@@ -82,7 +87,9 @@ pub struct OutlookEmail {
 fn generate_code_verifier() -> String {
     let chars = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut rng = rand::thread_rng();
-    (0..64).map(|_| chars[rng.gen_range(0..chars.len())] as char).collect()
+    (0..64)
+        .map(|_| chars[rng.gen_range(0..chars.len())] as char)
+        .collect()
 }
 
 fn generate_code_challenge(verifier: &str) -> String {
@@ -91,43 +98,105 @@ fn generate_code_challenge(verifier: &str) -> String {
     general_purpose::URL_SAFE_NO_PAD.encode(hasher.finalize())
 }
 
-// ─── Gmail token helpers ──────────────────────────────────────────────────────
+// ─── Time helpers ─────────────────────────────────────────────────────────────
 
 fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
-fn token_filename(email: &str) -> String {
-    format!("gmail_{}.json", urlencoding::encode(email))
+// ─── Accounts list (stored in $CONFIG_DIR/mailfusion/accounts.json) ───────────
+
+fn get_accounts_file() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("mailfusion")
+        .join("accounts.json")
 }
 
-async fn save_tokens(email: &str, token: &TokenData, dir: &std::path::Path) -> Result<(), String> {
-    tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
+fn load_account_list() -> Vec<String> {
+    let path = get_accounts_file();
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+fn save_account_list(accounts: &[String]) -> Result<(), String> {
+    let path = get_accounts_file();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string(accounts).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| e.to_string())
+}
+
+fn add_to_account_list(email: &str) -> Result<(), String> {
+    let mut accounts = load_account_list();
+    if !accounts.iter().any(|a| a == email) {
+        accounts.push(email.to_string());
+        save_account_list(&accounts)?;
+    }
+    Ok(())
+}
+
+fn remove_from_account_list(email: &str) -> Result<(), String> {
+    let accounts: Vec<String> = load_account_list()
+        .into_iter()
+        .filter(|a| a != email)
+        .collect();
+    save_account_list(&accounts)
+}
+
+// ─── Keyring token storage ────────────────────────────────────────────────────
+
+fn save_to_keyring(email: &str, token: &TokenData) -> Result<(), String> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, email).map_err(|e| e.to_string())?;
     let json = serde_json::to_string(token).map_err(|e| e.to_string())?;
-    tokio::fs::write(dir.join(token_filename(email)), json).await.map_err(|e| e.to_string())
+    entry.set_password(&json).map_err(|e| e.to_string())
 }
 
-async fn load_tokens(email: &str, dir: &std::path::Path) -> Option<TokenData> {
-    let json = tokio::fs::read_to_string(dir.join(token_filename(email))).await.ok()?;
+fn load_from_keyring(email: &str) -> Option<TokenData> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, email).ok()?;
+    let json = entry.get_password().ok()?;
     serde_json::from_str(&json).ok()
 }
 
-async fn get_google_user_email(client: &reqwest::Client, access_token: &str) -> Result<String, String> {
+fn delete_from_keyring(email: &str) {
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, email) {
+        let _ = entry.delete_password();
+    }
+}
+
+// ─── Google user email ────────────────────────────────────────────────────────
+
+async fn get_google_user_email(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> Result<String, String> {
     let resp: serde_json::Value = client
         .get("https://www.googleapis.com/oauth2/v2/userinfo")
         .bearer_auth(access_token)
-        .send().await.map_err(|e| e.to_string())?
-        .json().await.map_err(|e| e.to_string())?;
-    resp["email"].as_str()
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    resp["email"]
+        .as_str()
         .ok_or("Could not retrieve email from Google".to_string())
         .map(|s| s.to_string())
 }
+
+// ─── Token refresh ────────────────────────────────────────────────────────────
 
 async fn refresh_access_token(
     client: &reqwest::Client,
     refresh_token: &str,
     email: &str,
-    dir: &std::path::Path,
 ) -> Result<TokenData, String> {
     let resp: serde_json::Value = client
         .post(TOKEN_URL)
@@ -137,43 +206,72 @@ async fn refresh_access_token(
             ("refresh_token", refresh_token),
             ("grant_type", "refresh_token"),
         ])
-        .send().await.map_err(|e| e.to_string())?
-        .json().await.map_err(|e| e.to_string())?;
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
 
-    let access_token = resp["access_token"].as_str()
-        .ok_or("Missing access_token in refresh response")?.to_string();
+    if let Some(err) = resp["error"].as_str() {
+        return Err(format!(
+            "Token refresh failed: {} — {}",
+            err,
+            resp["error_description"].as_str().unwrap_or("")
+        ));
+    }
+
+    let access_token = resp["access_token"]
+        .as_str()
+        .ok_or("Missing access_token in refresh response")?
+        .to_string();
     let expires_in = resp["expires_in"].as_u64().unwrap_or(3600);
     let new_token = TokenData {
         access_token,
         refresh_token: Some(refresh_token.to_string()),
         expires_at: now_unix() + expires_in,
     };
-    save_tokens(email, &new_token, dir).await?;
+    save_to_keyring(email, &new_token)?;
     Ok(new_token)
 }
 
-async fn get_valid_token(state: &AppState, dir: &std::path::Path) -> Result<String, String> {
-    let email = state.current_account.lock().unwrap().clone()
+// ─── Get a valid (non-expired) access token for the current account ───────────
+
+async fn get_valid_token(state: &AppState) -> Result<String, String> {
+    let email = state
+        .current_account
+        .lock()
+        .unwrap()
+        .clone()
         .ok_or("No account selected. Please sign in first.")?;
 
     let token = state.tokens.lock().unwrap().get(&email).cloned();
     let token = match token {
         Some(t) => t,
-        None => match load_tokens(&email, dir).await {
+        None => match load_from_keyring(&email) {
             Some(t) => {
                 state.tokens.lock().unwrap().insert(email.clone(), t.clone());
                 t
             }
-            None => return Err(format!("Session expired for {}. Please sign in again.", email)),
+            None => {
+                return Err(format!(
+                    "Session expired for {}. Please sign in again.",
+                    email
+                ))
+            }
         },
     };
+
     if now_unix() + 60 >= token.expires_at {
-        let rt = token.refresh_token.ok_or("No refresh token — please re-authenticate")?;
-        let new_token = refresh_access_token(&state.http_client, &rt, &email, dir).await?;
+        let rt = token
+            .refresh_token
+            .ok_or("No refresh token — please re-authenticate")?;
+        let new_token = refresh_access_token(&state.http_client, &rt, &email).await?;
         let access = new_token.access_token.clone();
         state.tokens.lock().unwrap().insert(email, new_token);
         return Ok(access);
     }
+
     Ok(token.access_token)
 }
 
@@ -192,21 +290,27 @@ async fn get_graph_token(client: &reqwest::Client) -> Result<String, String> {
             ("grant_type", "client_credentials"),
             ("scope", "https://graph.microsoft.com/.default"),
         ])
-        .send().await.map_err(|e| e.to_string())?
-        .json().await.map_err(|e| e.to_string())?;
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
 
     if let Some(err) = resp["error"].as_str() {
         return Err(format!(
             "Graph auth failed: {} — {}",
-            err, resp["error_description"].as_str().unwrap_or("")
+            err,
+            resp["error_description"].as_str().unwrap_or("")
         ));
     }
-    resp["access_token"].as_str()
+    resp["access_token"]
+        .as_str()
         .ok_or("Missing access_token from Microsoft".to_string())
         .map(|s| s.to_string())
 }
 
-// ─── Gmail: fetch single email metadata (used for concurrent batching) ────────
+// ─── Gmail: fetch single email metadata (concurrent batching) ─────────────────
 
 async fn fetch_gmail_metadata(
     client: reqwest::Client,
@@ -222,8 +326,12 @@ async fn fetch_gmail_metadata(
             ("metadataHeaders", "From"),
             ("metadataHeaders", "Date"),
         ])
-        .send().await.map_err(|e| e.to_string())?
-        .json().await.map_err(|e| e.to_string())?;
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
 
     let empty = vec![];
     let hdrs = msg["payload"]["headers"].as_array().unwrap_or(&empty);
@@ -231,7 +339,8 @@ async fn fetch_gmail_metadata(
         hdrs.iter()
             .find(|h| h["name"].as_str() == Some(name))
             .and_then(|h| h["value"].as_str())
-            .unwrap_or("").to_string()
+            .unwrap_or("")
+            .to_string()
     };
 
     let label_ids: Vec<&str> = msg["labelIds"]
@@ -255,22 +364,20 @@ async fn fetch_gmail_metadata(
 #[tauri::command]
 async fn authenticate(
     state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
 ) -> Result<String, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let code_verifier = generate_code_verifier();
     let code_challenge = generate_code_challenge(&code_verifier);
 
-    let mut listener = None;
+    let mut bound_listener = None;
     let mut port = 0u16;
     for p in [8080u16, 8888, 9000, 9090, 7777, 9999, 8081, 8082] {
         if let Ok(l) = TcpListener::bind(format!("127.0.0.1:{}", p)).await {
             port = p;
-            listener = Some(l);
+            bound_listener = Some(l);
             break;
         }
     }
-    let listener = listener.ok_or("All OAuth ports are in use.")?;
+    let listener = bound_listener.ok_or("All OAuth ports are in use. Please close other apps and try again.")?;
     let redirect_uri = format!("http://localhost:{}/callback", port);
 
     let auth_url = format!(
@@ -287,31 +394,47 @@ async fn authenticate(
     open::that(&auth_url).map_err(|e| e.to_string())?;
 
     let (mut stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+    // Drop the listener immediately to release the port
+    drop(listener);
+
     let mut buf = [0u8; 4096];
     let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
     let request = String::from_utf8_lossy(&buf[..n]);
 
-    let code = request.lines().next()
+    let code = request
+        .lines()
+        .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|path| path.split_once('?').map(|(_, q)| q))
         .and_then(|query| {
             query.split('&').find_map(|kv| {
                 kv.split_once('=').and_then(|(k, v)| {
-                    if k == "code" { Some(urlencoding::decode(v).unwrap_or_default().into_owned()) }
-                    else { None }
+                    if k == "code" {
+                        Some(
+                            urlencoding::decode(v)
+                                .unwrap_or_default()
+                                .into_owned(),
+                        )
+                    } else {
+                        None
+                    }
                 })
             })
         })
-        .ok_or("Failed to extract authorization code")?;
+        .ok_or("Failed to extract authorization code from OAuth callback")?;
 
-    let _ = stream.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n\
-          <html><body style='font-family:sans-serif;text-align:center;padding:60px'>\
-          <h2 style='color:#137333'>Authentication successful!</h2>\
-          <p>You can close this tab.</p></body></html>",
-    ).await;
+    let _ = stream
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n\
+              <html><body style='font-family:sans-serif;text-align:center;padding:60px'>\
+              <h2 style='color:#137333'>Authentication successful!</h2>\
+              <p>You can close this tab and return to MailFusion.</p></body></html>",
+        )
+        .await;
 
-    let resp: serde_json::Value = state.http_client.post(TOKEN_URL)
+    let resp: serde_json::Value = state
+        .http_client
+        .post(TOKEN_URL)
         .form(&[
             ("client_id", CLIENT_ID),
             ("client_secret", CLIENT_SECRET),
@@ -320,33 +443,46 @@ async fn authenticate(
             ("grant_type", "authorization_code"),
             ("code_verifier", code_verifier.as_str()),
         ])
-        .send().await.map_err(|e| e.to_string())?
-        .json().await.map_err(|e| e.to_string())?;
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
 
     if let Some(err) = resp["error"].as_str() {
-        return Err(format!("Token exchange failed: {} — {}",
-            err, resp["error_description"].as_str().unwrap_or("")));
+        return Err(format!(
+            "Token exchange failed: {} — {}",
+            err,
+            resp["error_description"].as_str().unwrap_or("")
+        ));
     }
 
-    let access_token = resp["access_token"].as_str().ok_or("Missing access_token")?.to_string();
+    let access_token = resp["access_token"]
+        .as_str()
+        .ok_or("Missing access_token in token response")?
+        .to_string();
     let refresh_token = resp["refresh_token"].as_str().map(|s| s.to_string());
     let expires_in = resp["expires_in"].as_u64().unwrap_or(3600);
 
     let email = get_google_user_email(&state.http_client, &access_token).await?;
-    let token = TokenData { access_token, refresh_token, expires_at: now_unix() + expires_in };
-    save_tokens(&email, &token, &dir).await?;
+    let token = TokenData {
+        access_token,
+        refresh_token,
+        expires_at: now_unix() + expires_in,
+    };
+
+    save_to_keyring(&email, &token)?;
+    add_to_account_list(&email)?;
     state.tokens.lock().unwrap().insert(email.clone(), token);
     *state.current_account.lock().unwrap() = Some(email.clone());
+
     Ok(email)
 }
 
 #[tauri::command]
-async fn get_auth_status(
-    state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
-) -> Result<bool, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    Ok(get_valid_token(&state, &dir).await.is_ok())
+async fn get_auth_status(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    Ok(get_valid_token(&state).await.is_ok())
 }
 
 #[tauri::command]
@@ -357,34 +493,20 @@ async fn get_current_account(
 }
 
 #[tauri::command]
-async fn get_logged_in_accounts(
-    app: tauri::AppHandle,
-) -> Result<Vec<String>, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let mut accounts = Vec::new();
-    if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("gmail_") && name.ends_with(".json") {
-                let encoded = &name[6..name.len() - 5];
-                if let Ok(email) = urlencoding::decode(encoded) {
-                    accounts.push(email.to_string());
-                }
-            }
-        }
-    }
-    Ok(accounts)
+async fn get_logged_in_accounts() -> Result<Vec<String>, String> {
+    Ok(load_account_list())
 }
 
 #[tauri::command]
 async fn switch_account(
     email: String,
     state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
 ) -> Result<(), String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    if load_tokens(&email, &dir).await.is_none() {
-        return Err(format!("No saved session for {}. Please sign in again.", email));
+    if load_from_keyring(&email).is_none() {
+        return Err(format!(
+            "No saved session for {}. Please sign in again.",
+            email
+        ));
     }
     *state.current_account.lock().unwrap() = Some(email);
     Ok(())
@@ -394,13 +516,9 @@ async fn switch_account(
 async fn logout_account(
     email: String,
     state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
 ) -> Result<(), String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let path = dir.join(token_filename(&email));
-    if path.exists() {
-        tokio::fs::remove_file(path).await.map_err(|e| e.to_string())?;
-    }
+    delete_from_keyring(&email);
+    remove_from_account_list(&email)?;
     state.tokens.lock().unwrap().remove(&email);
     let mut current = state.current_account.lock().unwrap();
     if current.as_deref() == Some(email.as_str()) {
@@ -410,17 +528,11 @@ async fn logout_account(
 }
 
 #[tauri::command]
-async fn logout(
-    state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
-) -> Result<(), String> {
+async fn logout(state: tauri::State<'_, AppState>) -> Result<(), String> {
     let email = state.current_account.lock().unwrap().clone();
     if let Some(email) = email {
-        let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-        let path = dir.join(token_filename(&email));
-        if path.exists() {
-            tokio::fs::remove_file(path).await.map_err(|e| e.to_string())?;
-        }
+        delete_from_keyring(&email);
+        remove_from_account_list(&email)?;
         state.tokens.lock().unwrap().remove(&email);
         *state.current_account.lock().unwrap() = None;
     }
@@ -430,17 +542,15 @@ async fn logout(
 #[tauri::command]
 async fn fetch_emails(
     state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
 ) -> Result<Vec<EmailHeader>, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let token = get_valid_token(&state, &dir).await?;
+    let token = get_valid_token(&state).await?;
 
-    // Step 1: collect ALL message IDs via pagination (500 per page)
     let mut all_ids: Vec<String> = Vec::new();
     let mut page_token: Option<String> = None;
 
     loop {
-        let mut req = state.http_client
+        let mut req = state
+            .http_client
             .get(format!("{}/users/me/messages", GMAIL_API_BASE))
             .bearer_auth(&token)
             .query(&[("labelIds", "INBOX"), ("maxResults", "500")]);
@@ -450,8 +560,16 @@ async fn fetch_emails(
         }
 
         let resp: serde_json::Value = req
-            .send().await.map_err(|e| e.to_string())?
-            .json().await.map_err(|e| e.to_string())?;
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if let Some(err) = resp["error"]["message"].as_str() {
+            return Err(format!("Gmail API error: {}", err));
+        }
 
         if let Some(msgs) = resp["messages"].as_array() {
             for m in msgs {
@@ -467,7 +585,6 @@ async fn fetch_emails(
         }
     }
 
-    // Step 2: fetch metadata concurrently in batches of 50
     let mut emails: Vec<EmailHeader> = Vec::with_capacity(all_ids.len());
 
     for chunk in all_ids.chunks(50) {
@@ -485,7 +602,6 @@ async fn fetch_emails(
         }
     }
 
-    // Sort descending — newest at top of the list
     emails.sort_by(|a, b| {
         let da = chrono::DateTime::parse_from_rfc2822(&a.date)
             .or_else(|_| chrono::DateTime::parse_from_rfc3339(&a.date))
@@ -505,17 +621,23 @@ async fn fetch_emails(
 async fn fetch_email_body(
     message_id: String,
     state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
 ) -> Result<EmailBody, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let token = get_valid_token(&state, &dir).await?;
+    let token = get_valid_token(&state).await?;
 
-    let msg: serde_json::Value = state.http_client
-        .get(format!("{}/users/me/messages/{}", GMAIL_API_BASE, message_id))
+    let msg: serde_json::Value = state
+        .http_client
+        .get(format!(
+            "{}/users/me/messages/{}",
+            GMAIL_API_BASE, message_id
+        ))
         .bearer_auth(&token)
         .query(&[("format", "full")])
-        .send().await.map_err(|e| e.to_string())?
-        .json().await.map_err(|e| e.to_string())?;
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
 
     fn find_body(part: &serde_json::Value, mime: &str) -> Option<String> {
         if part["mimeType"].as_str() == Some(mime) {
@@ -524,27 +646,30 @@ async fn fetch_email_body(
                 return String::from_utf8(decoded).ok();
             }
         }
-        part["parts"].as_array()?.iter().find_map(|p| find_body(p, mime))
+        part["parts"]
+            .as_array()?
+            .iter()
+            .find_map(|p| find_body(p, mime))
     }
 
     let html = find_body(&msg["payload"], "text/html").map(wrap_html_light);
     let plain = find_body(&msg["payload"], "text/plain")
         .or_else(|| msg["snippet"].as_str().map(|s| s.to_string()));
 
-    Ok(EmailBody { html, plain, attachments: vec![] })
+    Ok(EmailBody {
+        html,
+        plain,
+        attachments: vec![],
+    })
 }
-
-// ─── Gmail: mark email read / unread ─────────────────────────────────────────
 
 #[tauri::command]
 async fn mark_gmail_email_read(
     message_id: String,
     is_read: bool,
     state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
 ) -> Result<(), String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let token = get_valid_token(&state, &dir).await?;
+    let token = get_valid_token(&state).await?;
 
     let body = if is_read {
         serde_json::json!({ "removeLabelIds": ["UNREAD"] })
@@ -552,11 +677,17 @@ async fn mark_gmail_email_read(
         serde_json::json!({ "addLabelIds": ["UNREAD"] })
     };
 
-    let resp = state.http_client
-        .post(format!("{}/users/me/messages/{}/modify", GMAIL_API_BASE, message_id))
+    let resp = state
+        .http_client
+        .post(format!(
+            "{}/users/me/messages/{}/modify",
+            GMAIL_API_BASE, message_id
+        ))
         .bearer_auth(&token)
         .json(&body)
-        .send().await.map_err(|e| e.to_string())?;
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
 
     if !resp.status().is_success() {
         let err: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
@@ -568,21 +699,18 @@ async fn mark_gmail_email_read(
     Ok(())
 }
 
-// ─── Gmail: fetch sent emails ─────────────────────────────────────────────────
-
 #[tauri::command]
 async fn fetch_gmail_sent_emails(
     state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
 ) -> Result<Vec<EmailHeader>, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let token = get_valid_token(&state, &dir).await?;
+    let token = get_valid_token(&state).await?;
 
     let mut all_ids: Vec<String> = Vec::new();
     let mut page_token: Option<String> = None;
 
     loop {
-        let mut req = state.http_client
+        let mut req = state
+            .http_client
             .get(format!("{}/users/me/messages", GMAIL_API_BASE))
             .bearer_auth(&token)
             .query(&[("labelIds", "SENT"), ("maxResults", "500")]);
@@ -592,8 +720,12 @@ async fn fetch_gmail_sent_emails(
         }
 
         let resp: serde_json::Value = req
-            .send().await.map_err(|e| e.to_string())?
-            .json().await.map_err(|e| e.to_string())?;
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
 
         if let Some(msgs) = resp["messages"].as_array() {
             for m in msgs {
@@ -641,8 +773,6 @@ async fn fetch_gmail_sent_emails(
     Ok(emails)
 }
 
-// ─── Gmail: send email ────────────────────────────────────────────────────────
-
 #[tauri::command]
 async fn send_gmail_email(
     to: String,
@@ -650,10 +780,8 @@ async fn send_gmail_email(
     body: String,
     cc: Option<String>,
     state: tauri::State<'_, AppState>,
-    app: tauri::AppHandle,
 ) -> Result<(), String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let token = get_valid_token(&state, &dir).await?;
+    let token = get_valid_token(&state).await?;
 
     let mut raw = format!(
         "To: {}\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\n",
@@ -668,11 +796,14 @@ async fn send_gmail_email(
 
     let encoded = general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes());
 
-    let resp = state.http_client
+    let resp = state
+        .http_client
         .post(format!("{}/users/me/messages/send", GMAIL_API_BASE))
         .bearer_auth(&token)
         .json(&serde_json::json!({ "raw": encoded }))
-        .send().await.map_err(|e| e.to_string())?;
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
 
     if !resp.status().is_success() {
         let err: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
@@ -696,7 +827,10 @@ async fn send_outlook_email(
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     let token = get_graph_token(&state.http_client).await?;
-    let mb = mailbox.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_MAILBOX);
+    let mb = mailbox
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_MAILBOX);
 
     let mut message = serde_json::json!({
         "subject": subject,
@@ -712,11 +846,14 @@ async fn send_outlook_email(
         }
     }
 
-    let resp = state.http_client
+    let resp = state
+        .http_client
         .post(format!("{}/users/{}/sendMail", GRAPH_API_BASE, mb))
         .bearer_auth(&token)
         .json(&serde_json::json!({ "message": message }))
-        .send().await.map_err(|e| e.to_string())?;
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
 
     if !resp.status().is_success() {
         let err: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
@@ -734,7 +871,10 @@ async fn fetch_outlook_sent_emails(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<OutlookEmail>, String> {
     let token = get_graph_token(&state.http_client).await?;
-    let mb = mailbox.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_MAILBOX);
+    let mb = mailbox
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_MAILBOX);
 
     let url = format!(
         "{}/users/{}/mailFolders/sentItems/messages\
@@ -743,11 +883,16 @@ async fn fetch_outlook_sent_emails(
         GRAPH_API_BASE, mb
     );
 
-    let resp: serde_json::Value = state.http_client
+    let resp: serde_json::Value = state
+        .http_client
         .get(&url)
         .bearer_auth(&token)
-        .send().await.map_err(|e| e.to_string())?
-        .json().await.map_err(|e| e.to_string())?;
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
 
     if let Some(err) = resp["error"]["message"].as_str() {
         return Err(format!("Graph API error: {}", err));
@@ -756,9 +901,12 @@ async fn fetch_outlook_sent_emails(
     let mut emails = Vec::new();
     if let Some(messages) = resp["value"].as_array() {
         for m in messages {
-            // For sent items show the recipient name instead of sender
-            let to_name = m["toRecipients"][0]["emailAddress"]["name"].as_str().unwrap_or("");
-            let to_email = m["toRecipients"][0]["emailAddress"]["address"].as_str().unwrap_or("");
+            let to_name = m["toRecipients"][0]["emailAddress"]["name"]
+                .as_str()
+                .unwrap_or("");
+            let to_email = m["toRecipients"][0]["emailAddress"]["address"]
+                .as_str()
+                .unwrap_or("");
             let to = if to_name.is_empty() {
                 to_email.to_string()
             } else {
@@ -784,9 +932,11 @@ async fn fetch_outlook_emails(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<OutlookEmail>, String> {
     let token = get_graph_token(&state.http_client).await?;
-    let mb = mailbox.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_MAILBOX);
+    let mb = mailbox
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_MAILBOX);
 
-    // Fetch ALL emails via @odata.nextLink pagination (999 per page)
     let mut url = format!(
         "{}/users/{}/messages\
          ?$top=999\
@@ -798,11 +948,16 @@ async fn fetch_outlook_emails(
     let mut all_emails: Vec<OutlookEmail> = Vec::new();
 
     loop {
-        let resp: serde_json::Value = state.http_client
+        let resp: serde_json::Value = state
+            .http_client
             .get(&url)
             .bearer_auth(&token)
-            .send().await.map_err(|e| e.to_string())?
-            .json().await.map_err(|e| e.to_string())?;
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
 
         if let Some(err) = resp["error"]["message"].as_str() {
             return Err(format!("Graph API error: {}", err));
@@ -829,7 +984,6 @@ async fn fetch_outlook_emails(
             }
         }
 
-        // Follow nextLink until there are no more pages
         match resp["@odata.nextLink"].as_str() {
             Some(next) => url = next.to_string(),
             None => break,
@@ -846,35 +1000,49 @@ async fn fetch_outlook_email_body(
     state: tauri::State<'_, AppState>,
 ) -> Result<EmailBody, String> {
     let token = get_graph_token(&state.http_client).await?;
-    let mb = mailbox.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_MAILBOX);
+    let mb = mailbox
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_MAILBOX);
 
-    let resp: serde_json::Value = state.http_client
-        .get(format!("{}/users/{}/messages/{}",
-            GRAPH_API_BASE, mb, message_id))
+    let resp: serde_json::Value = state
+        .http_client
+        .get(format!(
+            "{}/users/{}/messages/{}",
+            GRAPH_API_BASE, mb, message_id
+        ))
         .bearer_auth(&token)
         .query(&[("$expand", "attachments")])
-        .send().await.map_err(|e| e.to_string())?
-        .json().await.map_err(|e| e.to_string())?;
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
 
     if let Some(err) = resp["error"]["message"].as_str() {
         return Err(format!("Graph API error: {}", err));
     }
 
-    // ── Process attachments ──────────────────────────────────────────────────
     let mut file_attachments: Vec<AttachmentInfo> = Vec::new();
-    let mut inline_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut inline_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
 
     if let Some(atts) = resp["attachments"].as_array() {
         for att in atts {
             let is_inline = att["isInline"].as_bool().unwrap_or(false);
-            let content_type = att["contentType"].as_str().unwrap_or("application/octet-stream").to_string();
+            let content_type = att["contentType"]
+                .as_str()
+                .unwrap_or("application/octet-stream")
+                .to_string();
             let content_bytes = att["contentBytes"].as_str().unwrap_or("").to_string();
             let raw_cid = att["contentId"].as_str().unwrap_or("").to_string();
 
             if is_inline && !raw_cid.is_empty() && !content_bytes.is_empty() {
                 let data_url = format!("data:{};base64,{}", content_type, content_bytes);
-                // Store both with and without angle brackets
-                let clean_cid = raw_cid.trim_matches(|c| c == '<' || c == '>').to_string();
+                let clean_cid = raw_cid
+                    .trim_matches(|c| c == '<' || c == '>')
+                    .to_string();
                 inline_map.insert(raw_cid, data_url.clone());
                 inline_map.insert(clean_cid, data_url);
             } else if !is_inline {
@@ -894,7 +1062,6 @@ async fn fetch_outlook_email_body(
     let content_type_field = resp["body"]["contentType"].as_str().unwrap_or("text");
     let mut content = resp["body"]["content"].as_str().unwrap_or("").to_string();
 
-    // Replace CID references with embedded data URIs
     for (cid, data_url) in &inline_map {
         content = content.replace(&format!("cid:{}", cid), data_url);
     }
@@ -906,13 +1073,19 @@ async fn fetch_outlook_email_body(
         || (content.contains("</") && content.contains('<'));
 
     if looks_like_html {
-        Ok(EmailBody { html: Some(wrap_html_light(content)), plain: None, attachments: file_attachments })
+        Ok(EmailBody {
+            html: Some(wrap_html_light(content)),
+            plain: None,
+            attachments: file_attachments,
+        })
     } else {
-        Ok(EmailBody { html: None, plain: Some(content), attachments: file_attachments })
+        Ok(EmailBody {
+            html: None,
+            plain: Some(content),
+            attachments: file_attachments,
+        })
     }
 }
-
-// ─── Outlook: mark email read / unread ───────────────────────────────────────
 
 #[tauri::command]
 async fn mark_outlook_email_read(
@@ -922,13 +1095,22 @@ async fn mark_outlook_email_read(
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     let token = get_graph_token(&state.http_client).await?;
-    let mb = mailbox.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_MAILBOX);
+    let mb = mailbox
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_MAILBOX);
 
-    let resp = state.http_client
-        .patch(format!("{}/users/{}/messages/{}", GRAPH_API_BASE, mb, message_id))
+    let resp = state
+        .http_client
+        .patch(format!(
+            "{}/users/{}/messages/{}",
+            GRAPH_API_BASE, mb, message_id
+        ))
         .bearer_auth(&token)
         .json(&serde_json::json!({ "isRead": is_read }))
-        .send().await.map_err(|e| e.to_string())?;
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
 
     if !resp.status().is_success() {
         let err: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
@@ -940,8 +1122,6 @@ async fn mark_outlook_email_read(
     Ok(())
 }
 
-// ─── Outlook: fetch thread messages by conversationId ─────────────────────────
-
 #[tauri::command]
 async fn fetch_outlook_thread(
     conversation_id: String,
@@ -949,20 +1129,31 @@ async fn fetch_outlook_thread(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<OutlookEmail>, String> {
     let token = get_graph_token(&state.http_client).await?;
-    let mb = mailbox.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_MAILBOX);
+    let mb = mailbox
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_MAILBOX);
     let filter = format!("conversationId eq '{}'", conversation_id);
 
-    let resp: serde_json::Value = state.http_client
+    let resp: serde_json::Value = state
+        .http_client
         .get(format!("{}/users/{}/messages", GRAPH_API_BASE, mb))
         .bearer_auth(&token)
         .query(&[
             ("$filter", filter.as_str()),
             ("$orderby", "receivedDateTime asc"),
-            ("$select", "id,subject,from,receivedDateTime,bodyPreview,isRead,conversationId"),
+            (
+                "$select",
+                "id,subject,from,receivedDateTime,bodyPreview,isRead,conversationId",
+            ),
             ("$top", "50"),
         ])
-        .send().await.map_err(|e| e.to_string())?
-        .json().await.map_err(|e| e.to_string())?;
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
 
     if let Some(err) = resp["error"]["message"].as_str() {
         return Err(format!("Graph API error: {}", err));
@@ -992,9 +1183,11 @@ async fn fetch_outlook_thread(
     Ok(emails)
 }
 
-// ─── Injects a light-mode base style into HTML emails ─────────────────────────
+// ─── Inject light-mode base style into HTML emails ────────────────────────────
+
 fn wrap_html_light(html: String) -> String {
-    let style = "<style>html,body{background:#ffffff !important;color:#202124 !important;}</style>";
+    let style =
+        "<style>html,body{background:#ffffff !important;color:#202124 !important;}</style>";
     if let Some(pos) = html.to_lowercase().find("</head>") {
         let mut out = html.clone();
         out.insert_str(pos, style);
@@ -1010,12 +1203,16 @@ fn wrap_html_light(html: String) -> String {
 
 #[tauri::command]
 async fn read_note(path: String) -> Result<String, String> {
-    tokio::fs::read_to_string(&path).await.map_err(|e| e.to_string())
+    tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn write_note(path: String, content: String) -> Result<(), String> {
-    tokio::fs::write(&path, content).await.map_err(|e| e.to_string())
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // ─── Entry point ──────────────────────────────────────────────────────────────

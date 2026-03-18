@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { EmailHeader, EmailBody, OutlookEmail } from "./types";
 import ComposeModal from "./ComposeModal";
+import { useAccountStore } from "./store";
 import "./App.css";
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -286,8 +287,8 @@ function ReadingPane({
 // ── Gmail tab ─────────────────────────────────────────────────────────────────
 
 function GmailTab() {
-  const [accounts, setAccounts] = useState<string[]>([]);
-  const [currentAccount, setCurrentAccount] = useState<string | null>(null);
+  const { accounts, currentAccount, setAccounts, setCurrentAccount, addAccount, removeAccount } =
+    useAccountStore();
   const [authLoading, setAuthLoading] = useState(true);
   const [signingIn, setSigningIn] = useState(false);
   const [folder, setFolder] = useState<"inbox" | "sent">("inbox");
@@ -301,7 +302,7 @@ function GmailTab() {
   const [showCompose, setShowCompose] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => { loadAccounts(); }, []);
+  useEffect(() => { loadAccounts(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (currentAccount) loadEmails(folder);
@@ -330,7 +331,7 @@ function GmailTab() {
     try {
       const email = await invoke<string>("authenticate");
       setCurrentAccount(email);
-      setAccounts(prev => prev.includes(email) ? prev : [...prev, email]);
+      addAccount(email);
       loadEmails("inbox");
     } catch (e) { setError(String(e)); }
     finally { setSigningIn(false); }
@@ -349,11 +350,12 @@ function GmailTab() {
     try {
       await invoke("logout_account", { email });
       const remaining = accounts.filter(a => a !== email);
-      setAccounts(remaining);
+      removeAccount(email);
       if (currentAccount === email) {
-        setCurrentAccount(remaining[0] ?? null);
+        const next = remaining[0] ?? null;
+        setCurrentAccount(next);
         setEmails([]); setSelected(null); setEmailBody(null);
-        if (remaining[0]) await invoke("switch_account", { email: remaining[0] });
+        if (next) await invoke("switch_account", { email: next });
       }
     } catch (e) { setError(String(e)); }
   }
