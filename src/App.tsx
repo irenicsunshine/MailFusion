@@ -503,6 +503,8 @@ function GmailTab() {
 
 // ── Outlook tab ───────────────────────────────────────────────────────────────
 
+const DEFAULT_OUTLOOK_MAILBOX = "agentzeusacs@ie.gt.com";
+
 function OutlookTab() {
   const [folder, setFolder] = useState<"inbox" | "sent">("inbox");
   const [emails, setEmails] = useState<OutlookEmail[]>([]);
@@ -516,33 +518,70 @@ function OutlookTab() {
   const [thread, setThread] = useState<OutlookEmail[]>([]);
   const [threadBodies, setThreadBodies] = useState<Record<string, EmailBody | null>>({});
   const [expandedThreadIds, setExpandedThreadIds] = useState<Set<string>>(new Set());
+  const [mailbox, setMailbox] = useState(DEFAULT_OUTLOOK_MAILBOX);
+  const [showChangeEmail, setShowChangeEmail] = useState(false);
+  const [inputEmail, setInputEmail] = useState("");
+  const [dialogError, setDialogError] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => { loadEmails(folder); }, [folder]);
+  useEffect(() => { loadEmails(folder, mailbox); }, [folder]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  async function loadEmails(f: "inbox" | "sent") {
+  async function loadEmails(f: "inbox" | "sent", mb: string) {
     setLoading(true); setError(null); setSelected(null); setEmailBody(null);
     setThread([]); setThreadBodies({}); setExpandedThreadIds(new Set());
     try {
       const cmd = f === "sent" ? "fetch_outlook_sent_emails" : "fetch_outlook_emails";
-      const result = await invoke<OutlookEmail[]>(cmd);
+      const result = await invoke<OutlookEmail[]>(cmd, { mailbox: mb });
       setEmails(result);
     } catch (e) { setError(String(e)); }
     finally { setLoading(false); }
+  }
+
+  const GMAIL_DOMAINS = ["gmail.com", "googlemail.com", "yahoo.com", "icloud.com", "me.com", "mac.com"];
+
+  function isMicrosoftEmail(email: string): boolean {
+    const domain = email.split("@")[1]?.toLowerCase() ?? "";
+    return !GMAIL_DOMAINS.includes(domain);
+  }
+
+  function handleChangeEmail() {
+    const trimmed = inputEmail.trim();
+    if (!trimmed) return;
+    if (!trimmed.includes("@")) {
+      setDialogError("Please enter a valid email address.");
+      return;
+    }
+    if (!isMicrosoftEmail(trimmed)) {
+      setDialogError("Microsoft Graph API only supports Outlook / Exchange / Azure AD emails. Gmail and other providers are not supported.");
+      return;
+    }
+    setDialogError(null);
+    setMailbox(trimmed);
+    setShowChangeEmail(false);
+    setInputEmail("");
+    loadEmails(folder, trimmed);
+  }
+
+  function openChangeDialog() {
+    setInputEmail(mailbox);
+    setDialogError(null);
+    setShowChangeEmail(true);
+    // Focus after render
+    setTimeout(() => inputRef.current?.focus(), 50);
   }
 
   async function openEmail(email: OutlookEmail) {
     setSelected(email); setEmailBody(null); setBodyLoading(true); setViewMode("formatted");
     setThread([]); setThreadBodies({}); setExpandedThreadIds(new Set());
     try {
-      const result = await invoke<EmailBody>("fetch_outlook_email_body", { messageId: email.id });
+      const result = await invoke<EmailBody>("fetch_outlook_email_body", { messageId: email.id, mailbox });
       setEmailBody(result);
     } catch (e) { setError(String(e)); }
     finally { setBodyLoading(false); }
 
-    // Auto mark as read on open
     if (!email.is_read) {
-      invoke("mark_outlook_email_read", { messageId: email.id, isRead: true })
+      invoke("mark_outlook_email_read", { messageId: email.id, isRead: true, mailbox })
         .then(() => {
           setEmails(prev => prev.map(e => e.id === email.id ? { ...e, is_read: true } : e));
           setSelected(prev => prev ? { ...prev, is_read: true } : prev);
@@ -554,9 +593,10 @@ function OutlookTab() {
       try {
         const msgs = await invoke<OutlookEmail[]>("fetch_outlook_thread", {
           conversationId: email.conversation_id,
+          mailbox,
         });
         setThread(msgs.filter(m => m.id !== email.id));
-      } catch { /* thread is non-critical, silently ignore */ }
+      } catch { /* thread is non-critical */ }
     }
   }
 
@@ -564,7 +604,7 @@ function OutlookTab() {
     if (!selected) return;
     const newIsRead = !selected.is_read;
     try {
-      await invoke("mark_outlook_email_read", { messageId: selected.id, isRead: newIsRead });
+      await invoke("mark_outlook_email_read", { messageId: selected.id, isRead: newIsRead, mailbox });
       setEmails(prev => prev.map(e => e.id === selected.id ? { ...e, is_read: newIsRead } : e));
       setSelected(prev => prev ? { ...prev, is_read: newIsRead } : prev);
     } catch (e) { setError(String(e)); }
@@ -580,7 +620,7 @@ function OutlookTab() {
     if (threadBodies[messageId] !== undefined) return;
     setThreadBodies(prev => ({ ...prev, [messageId]: null }));
     try {
-      const body = await invoke<EmailBody>("fetch_outlook_email_body", { messageId });
+      const body = await invoke<EmailBody>("fetch_outlook_email_body", { messageId, mailbox });
       setThreadBodies(prev => ({ ...prev, [messageId]: body }));
     } catch { /* ignore */ }
   }
@@ -593,17 +633,75 @@ function OutlookTab() {
           <button onClick={() => setError(null)}>✕</button>
         </div>
       )}
+
+      {/* Change Email Dialog */}
+      {showChangeEmail && (
+        <div className="dialog-overlay" onClick={() => { setShowChangeEmail(false); setDialogError(null); }}>
+          <div className="dialog-box" onClick={e => e.stopPropagation()}>
+            <div className="dialog-header">
+              <span className="dialog-title">Change Mailbox</span>
+              <button className="icon-close" onClick={() => { setShowChangeEmail(false); setDialogError(null); }}>✕</button>
+            </div>
+            <p className="dialog-subtitle">Enter an Outlook / Exchange / Azure AD email address:</p>
+            <input
+              ref={inputRef}
+              className={`dialog-input${dialogError ? " dialog-input-error" : ""}`}
+              type="text"
+              placeholder="user@company.com"
+              value={inputEmail}
+              onChange={e => { setInputEmail(e.target.value); setDialogError(null); }}
+              onKeyDown={e => e.key === "Enter" && handleChangeEmail()}
+            />
+            {dialogError && (
+              <div className="dialog-error">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#d93025" strokeWidth="2">
+                  <circle cx="12" cy="12" r="10" />
+                  <line x1="12" y1="8" x2="12" y2="12" />
+                  <line x1="12" y1="16" x2="12.01" y2="16" />
+                </svg>
+                {dialogError}
+              </div>
+            )}
+            <div className="dialog-note">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#0078D4" strokeWidth="2">
+                <circle cx="12" cy="12" r="10" />
+                <line x1="12" y1="16" x2="12" y2="12" />
+                <line x1="12" y1="8" x2="12.01" y2="8" />
+              </svg>
+              Only Microsoft / Outlook / Exchange emails are supported. Gmail addresses will not work.
+            </div>
+            <div className="dialog-footer">
+              <button className="btn-outline small" onClick={() => { setShowChangeEmail(false); setDialogError(null); }}>Cancel</button>
+              <button className="btn-compose" onClick={handleChangeEmail} disabled={!inputEmail.trim()}>
+                Load Emails
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="main-layout">
         <aside className="email-list" ref={listRef}>
           <div className="email-list-header">
             <div className="header-row1">
-              <span className="inbox-label">
+              <span className="inbox-label" title={mailbox}>
                 <span className="outlook-dot" />
-                agentzeusacs@ie.gt.com
+                <span className="mailbox-text">{mailbox}</span>
               </span>
+              <button
+                className="btn-change-email"
+                onClick={openChangeDialog}
+                title="Change mailbox"
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                  <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                </svg>
+                Change
+              </button>
             </div>
             <div className="header-row2">
-              <button className="btn-outline small" onClick={() => loadEmails(folder)} disabled={loading}>
+              <button className="btn-outline small" onClick={() => loadEmails(folder, mailbox)} disabled={loading}>
                 {loading ? "…" : "Refresh"}
               </button>
               <button className="btn-compose" onClick={() => setShowCompose(true)}>
@@ -709,7 +807,7 @@ export default function App() {
               <path d="M8 14l16 13L40 14" stroke="#0078D4" strokeWidth="2" fill="none" />
             </svg>
           )}
-          <span className="app-title">Mail Desktop</span>
+          <span className="app-title">MailFusion</span>
         </div>
 
         {/* Tab switcher */}

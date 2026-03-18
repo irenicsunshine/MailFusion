@@ -521,3 +521,61 @@ button:disabled { opacity: 0.55; cursor: default; }
 .thread-card-body { border-top: 1px solid var(--border); }
 .thread-card-body .email-iframe { height: 300px; min-height: 200px; }
 .thread-card-body .email-plain { padding: 12px 14px; font-size: 13px; }
+
+/* ─── Change Email Dialog ─────────────────────────────────────────────────── */
+.dialog-overlay {
+  position: fixed; inset: 0; background: rgba(0,0,0,0.4);
+  display: flex; align-items: center; justify-content: center;
+  z-index: 999;
+}
+.dialog-box {
+  background: #fff; border-radius: 12px; padding: 24px;
+  width: 380px; max-width: 90vw;
+  box-shadow: 0 8px 32px rgba(0,0,0,0.18);
+  display: flex; flex-direction: column; gap: 14px;
+}
+.dialog-header {
+  display: flex; align-items: center; justify-content: space-between;
+}
+.dialog-title { font-size: 16px; font-weight: 600; color: var(--text-main); }
+.dialog-subtitle { font-size: 13px; color: var(--text-sub); }
+.dialog-input {
+  width: 100%; padding: 9px 12px; border: 1.5px solid var(--border);
+  border-radius: 8px; font-size: 14px; outline: none;
+  transition: border-color 0.15s;
+}
+.dialog-input:focus { border-color: var(--blue); }
+.dialog-footer {
+  display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px;
+}
+
+/* ─── Change Email button ─────────────────────────────────────────────────── */
+.btn-change-email {
+  display: flex; align-items: center; gap: 4px;
+  padding: 3px 8px; font-size: 11px; font-weight: 500;
+  color: #0078D4; background: #e3f2fd; border: 1px solid #90caf9;
+  border-radius: 6px; cursor: pointer; white-space: nowrap;
+  transition: background 0.15s;
+}
+.btn-change-email:hover { background: #bbdefb; }
+
+/* ─── Mailbox text truncation ─────────────────────────────────────────────── */
+.mailbox-text {
+  max-width: 140px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+  display: inline-block; vertical-align: bottom;
+}
+.header-row1 { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+
+/* ─── Dialog error & note ─────────────────────────────────────────────────── */
+.dialog-input-error { border-color: #d93025 !important; }
+.dialog-error {
+  display: flex; align-items: flex-start; gap: 6px;
+  font-size: 12px; color: #d93025; line-height: 1.4;
+  background: #fce8e6; border-radius: 6px; padding: 8px 10px;
+}
+.dialog-note {
+  display: flex; align-items: flex-start; gap: 6px;
+  font-size: 12px; color: #0078D4; line-height: 1.4;
+  background: #e3f2fd; border-radius: 6px; padding: 8px 10px;
+}

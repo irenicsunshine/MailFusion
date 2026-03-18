@@ -21,7 +21,7 @@ const SCOPES: &str = "https://www.googleapis.com/auth/gmail.modify https://www.g
 const AZURE_TENANT_ID: &str = env!("AZURE_TENANT_ID");
 const AZURE_CLIENT_ID: &str = env!("AZURE_CLIENT_ID");
 const AZURE_CLIENT_SECRET: &str = env!("AZURE_CLIENT_SECRET");
-const OUTLOOK_MAILBOX: &str = "agentzeusacs@ie.gt.com";
+const DEFAULT_MAILBOX: &str = "agentzeusacs@ie.gt.com";
 const GRAPH_API_BASE: &str = "https://graph.microsoft.com/v1.0";
 
 // ─── App state ────────────────────────────────────────────────────────────────
@@ -603,9 +603,11 @@ async fn send_outlook_email(
     subject: String,
     body: String,
     cc: Option<String>,
+    mailbox: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     let token = get_graph_token(&state.http_client).await?;
+    let mb = mailbox.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_MAILBOX);
 
     let mut message = serde_json::json!({
         "subject": subject,
@@ -622,7 +624,7 @@ async fn send_outlook_email(
     }
 
     let resp = state.http_client
-        .post(format!("{}/users/{}/sendMail", GRAPH_API_BASE, OUTLOOK_MAILBOX))
+        .post(format!("{}/users/{}/sendMail", GRAPH_API_BASE, mb))
         .bearer_auth(&token)
         .json(&serde_json::json!({ "message": message }))
         .send().await.map_err(|e| e.to_string())?;
@@ -639,15 +641,17 @@ async fn send_outlook_email(
 
 #[tauri::command]
 async fn fetch_outlook_sent_emails(
+    mailbox: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<OutlookEmail>, String> {
     let token = get_graph_token(&state.http_client).await?;
+    let mb = mailbox.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_MAILBOX);
 
     let url = format!(
         "{}/users/{}/mailFolders/sentItems/messages\
          ?$top=50&$orderby=sentDateTime desc\
          &$select=id,subject,from,toRecipients,sentDateTime,bodyPreview,isRead,conversationId",
-        GRAPH_API_BASE, OUTLOOK_MAILBOX
+        GRAPH_API_BASE, mb
     );
 
     let resp: serde_json::Value = state.http_client
@@ -687,9 +691,11 @@ async fn fetch_outlook_sent_emails(
 
 #[tauri::command]
 async fn fetch_outlook_emails(
+    mailbox: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<OutlookEmail>, String> {
     let token = get_graph_token(&state.http_client).await?;
+    let mb = mailbox.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_MAILBOX);
 
     // Fetch ALL emails via @odata.nextLink pagination (999 per page)
     let mut url = format!(
@@ -697,7 +703,7 @@ async fn fetch_outlook_emails(
          ?$top=999\
          &$orderby=receivedDateTime desc\
          &$select=id,subject,from,receivedDateTime,bodyPreview,isRead,conversationId",
-        GRAPH_API_BASE, OUTLOOK_MAILBOX
+        GRAPH_API_BASE, mb
     );
 
     let mut all_emails: Vec<OutlookEmail> = Vec::new();
@@ -747,13 +753,15 @@ async fn fetch_outlook_emails(
 #[tauri::command]
 async fn fetch_outlook_email_body(
     message_id: String,
+    mailbox: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<EmailBody, String> {
     let token = get_graph_token(&state.http_client).await?;
+    let mb = mailbox.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_MAILBOX);
 
     let resp: serde_json::Value = state.http_client
         .get(format!("{}/users/{}/messages/{}",
-            GRAPH_API_BASE, OUTLOOK_MAILBOX, message_id))
+            GRAPH_API_BASE, mb, message_id))
         .bearer_auth(&token)
         .query(&[("$expand", "attachments")])
         .send().await.map_err(|e| e.to_string())?
@@ -821,12 +829,14 @@ async fn fetch_outlook_email_body(
 async fn mark_outlook_email_read(
     message_id: String,
     is_read: bool,
+    mailbox: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     let token = get_graph_token(&state.http_client).await?;
+    let mb = mailbox.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_MAILBOX);
 
     let resp = state.http_client
-        .patch(format!("{}/users/{}/messages/{}", GRAPH_API_BASE, OUTLOOK_MAILBOX, message_id))
+        .patch(format!("{}/users/{}/messages/{}", GRAPH_API_BASE, mb, message_id))
         .bearer_auth(&token)
         .json(&serde_json::json!({ "isRead": is_read }))
         .send().await.map_err(|e| e.to_string())?;
@@ -846,13 +856,15 @@ async fn mark_outlook_email_read(
 #[tauri::command]
 async fn fetch_outlook_thread(
     conversation_id: String,
+    mailbox: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<OutlookEmail>, String> {
     let token = get_graph_token(&state.http_client).await?;
+    let mb = mailbox.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_MAILBOX);
     let filter = format!("conversationId eq '{}'", conversation_id);
 
     let resp: serde_json::Value = state.http_client
-        .get(format!("{}/users/{}/messages", GRAPH_API_BASE, OUTLOOK_MAILBOX))
+        .get(format!("{}/users/{}/messages", GRAPH_API_BASE, mb))
         .bearer_auth(&token)
         .query(&[
             ("$filter", filter.as_str()),

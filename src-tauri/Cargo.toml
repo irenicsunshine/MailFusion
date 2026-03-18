@@ -1,12 +1,12 @@
 [package]
-name = "tauri-app"
+name = "mailfusion"
 version = "0.1.0"
-description = "A Tauri Gmail App"
+description = "MailFusion — Gmail & Outlook desktop client"
 authors = ["you"]
 edition = "2021"
 
 [lib]
-name = "tauri_app_lib"
+name = "mailfusion_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
