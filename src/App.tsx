@@ -286,7 +286,8 @@ function ReadingPane({
 // ── Gmail tab ─────────────────────────────────────────────────────────────────
 
 function GmailTab() {
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [accounts, setAccounts] = useState<string[]>([]);
+  const [currentAccount, setCurrentAccount] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [signingIn, setSigningIn] = useState(false);
   const [folder, setFolder] = useState<"inbox" | "sent">("inbox");
@@ -300,32 +301,60 @@ function GmailTab() {
   const [showCompose, setShowCompose] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    invoke<boolean>("get_auth_status")
-      .then((ok) => { setIsAuthenticated(ok); if (ok) loadEmails("inbox"); })
-      .catch((e) => setError(String(e)))
-      .finally(() => setAuthLoading(false));
-  }, []);
+  useEffect(() => { loadAccounts(); }, []);
 
   useEffect(() => {
-    if (isAuthenticated) loadEmails(folder);
-  }, [folder]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (currentAccount) loadEmails(folder);
+  }, [folder, currentAccount]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  async function loadAccounts() {
+    setAuthLoading(true);
+    try {
+      const [accs, current] = await Promise.all([
+        invoke<string[]>("get_logged_in_accounts"),
+        invoke<string | null>("get_current_account"),
+      ]);
+      setAccounts(accs);
+      if (current) {
+        setCurrentAccount(current);
+      } else if (accs.length > 0) {
+        await invoke("switch_account", { email: accs[0] });
+        setCurrentAccount(accs[0]);
+      }
+    } catch (e) { setError(String(e)); }
+    finally { setAuthLoading(false); }
+  }
 
   async function signIn() {
     setSigningIn(true); setError(null);
     try {
-      await invoke("authenticate");
-      setIsAuthenticated(true);
+      const email = await invoke<string>("authenticate");
+      setCurrentAccount(email);
+      setAccounts(prev => prev.includes(email) ? prev : [...prev, email]);
       loadEmails("inbox");
     } catch (e) { setError(String(e)); }
     finally { setSigningIn(false); }
   }
 
-  async function signOut() {
+  async function switchAccount(email: string) {
+    if (email === currentAccount) return;
     try {
-      await invoke("logout");
-      setIsAuthenticated(false);
-      setEmails([]); setSelected(null); setEmailBody(null); setError(null);
+      await invoke("switch_account", { email });
+      setCurrentAccount(email);
+      setSelected(null); setEmailBody(null); setEmails([]);
+    } catch (e) { setError(String(e)); }
+  }
+
+  async function signOutAccount(email: string) {
+    try {
+      await invoke("logout_account", { email });
+      const remaining = accounts.filter(a => a !== email);
+      setAccounts(remaining);
+      if (currentAccount === email) {
+        setCurrentAccount(remaining[0] ?? null);
+        setEmails([]); setSelected(null); setEmailBody(null);
+        if (remaining[0]) await invoke("switch_account", { email: remaining[0] });
+      }
     } catch (e) { setError(String(e)); }
   }
 
@@ -346,15 +375,12 @@ function GmailTab() {
       setEmailBody(result);
     } catch (e) { setError(String(e)); }
     finally { setBodyLoading(false); }
-
-    // Auto mark as read on open
     if (!email.is_read) {
       invoke("mark_gmail_email_read", { messageId: email.id, isRead: true })
         .then(() => {
           setEmails(prev => prev.map(e => e.id === email.id ? { ...e, is_read: true } : e));
           setSelected(prev => prev ? { ...prev, is_read: true } : prev);
-        })
-        .catch(() => {});
+        }).catch(() => {});
     }
   }
 
@@ -372,8 +398,8 @@ function GmailTab() {
     return <div className="tab-loading"><div className="splash-spinner" /></div>;
   }
 
-  // Not signed in — show centered sign-in card
-  if (!isAuthenticated) {
+  // No accounts — show sign in screen
+  if (accounts.length === 0) {
     return (
       <div className="signin-screen">
         <div className="signin-card">
@@ -418,11 +444,30 @@ function GmailTab() {
       <div className="main-layout">
         <aside className="email-list" ref={listRef}>
           <div className="email-list-header">
-            <div className="header-row1">
-              <span className="inbox-label">Gmail</span>
-              {emails.length > 0 && <span className="inbox-count">{emails.length}</span>}
+
+            {/* Account switcher */}
+            <div className="account-switcher">
+              {accounts.map(acc => (
+                <div
+                  key={acc}
+                  className={`account-item${acc === currentAccount ? " active" : ""}`}
+                  onClick={() => switchAccount(acc)}
+                >
+                  <Avatar from={acc} size={26} />
+                  <span className="account-email">{acc}</span>
+                  <button
+                    className="account-signout"
+                    title="Sign out"
+                    onClick={e => { e.stopPropagation(); signOutAccount(acc); }}
+                  >✕</button>
+                </div>
+              ))}
+              <button className="btn-add-account" onClick={signIn} disabled={signingIn}>
+                {signingIn ? "Opening browser…" : "+ Add Account"}
+              </button>
             </div>
-            <div className="header-row2">
+
+            <div className="header-row2" style={{ marginTop: 6 }}>
               <button className="btn-outline small" onClick={() => loadEmails(folder)} disabled={emailsLoading}>
                 {emailsLoading ? "…" : "Refresh"}
               </button>
@@ -433,25 +478,14 @@ function GmailTab() {
                 </svg>
                 Compose
               </button>
-              <button className="btn-signout small" onClick={signOut}>Sign out</button>
             </div>
           </div>
 
-          {/* Folder tabs */}
           <div style={{ display: "flex", gap: 6, padding: "8px 12px", borderBottom: "1px solid #e0e0e0" }}>
-            <button
-              className={`btn-folder${folder === "inbox" ? " active" : ""}`}
-              onClick={() => setFolder("inbox")}
-            >
-              Inbox
-            </button>
-            <button
-              className={`btn-folder${folder === "sent" ? " active" : ""}`}
-              onClick={() => setFolder("sent")}
-            >
-              Sent
-            </button>
+            <button className={`btn-folder${folder === "inbox" ? " active" : ""}`} onClick={() => setFolder("inbox")}>Inbox</button>
+            <button className={`btn-folder${folder === "sent" ? " active" : ""}`} onClick={() => setFolder("sent")}>Sent</button>
           </div>
+
           {emailsLoading ? (
             <div className="list-placeholder"><div className="splash-spinner small" /></div>
           ) : emails.length === 0 ? (

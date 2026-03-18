@@ -34,7 +34,8 @@ struct TokenData {
 }
 
 pub struct AppState {
-    token: Mutex<Option<TokenData>>,
+    tokens: Mutex<std::collections::HashMap<String, TokenData>>,
+    current_account: Mutex<Option<String>>,
     http_client: reqwest::Client,
 }
 
@@ -96,20 +97,36 @@ fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
 
-async fn save_tokens(token: &TokenData, dir: &std::path::Path) -> Result<(), String> {
-    tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
-    let json = serde_json::to_string(token).map_err(|e| e.to_string())?;
-    tokio::fs::write(dir.join("tokens.json"), json).await.map_err(|e| e.to_string())
+fn token_filename(email: &str) -> String {
+    format!("gmail_{}.json", urlencoding::encode(email))
 }
 
-async fn load_tokens(dir: &std::path::Path) -> Option<TokenData> {
-    let json = tokio::fs::read_to_string(dir.join("tokens.json")).await.ok()?;
+async fn save_tokens(email: &str, token: &TokenData, dir: &std::path::Path) -> Result<(), String> {
+    tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(token).map_err(|e| e.to_string())?;
+    tokio::fs::write(dir.join(token_filename(email)), json).await.map_err(|e| e.to_string())
+}
+
+async fn load_tokens(email: &str, dir: &std::path::Path) -> Option<TokenData> {
+    let json = tokio::fs::read_to_string(dir.join(token_filename(email))).await.ok()?;
     serde_json::from_str(&json).ok()
+}
+
+async fn get_google_user_email(client: &reqwest::Client, access_token: &str) -> Result<String, String> {
+    let resp: serde_json::Value = client
+        .get("https://www.googleapis.com/oauth2/v2/userinfo")
+        .bearer_auth(access_token)
+        .send().await.map_err(|e| e.to_string())?
+        .json().await.map_err(|e| e.to_string())?;
+    resp["email"].as_str()
+        .ok_or("Could not retrieve email from Google".to_string())
+        .map(|s| s.to_string())
 }
 
 async fn refresh_access_token(
     client: &reqwest::Client,
     refresh_token: &str,
+    email: &str,
     dir: &std::path::Path,
 ) -> Result<TokenData, String> {
     let resp: serde_json::Value = client
@@ -131,24 +148,30 @@ async fn refresh_access_token(
         refresh_token: Some(refresh_token.to_string()),
         expires_at: now_unix() + expires_in,
     };
-    save_tokens(&new_token, dir).await?;
+    save_tokens(email, &new_token, dir).await?;
     Ok(new_token)
 }
 
 async fn get_valid_token(state: &AppState, dir: &std::path::Path) -> Result<String, String> {
-    let token = state.token.lock().unwrap().clone();
+    let email = state.current_account.lock().unwrap().clone()
+        .ok_or("No account selected. Please sign in first.")?;
+
+    let token = state.tokens.lock().unwrap().get(&email).cloned();
     let token = match token {
         Some(t) => t,
-        None => match load_tokens(dir).await {
-            Some(t) => { *state.token.lock().unwrap() = Some(t.clone()); t }
-            None => return Err("Not authenticated. Please sign in first.".to_string()),
+        None => match load_tokens(&email, dir).await {
+            Some(t) => {
+                state.tokens.lock().unwrap().insert(email.clone(), t.clone());
+                t
+            }
+            None => return Err(format!("Session expired for {}. Please sign in again.", email)),
         },
     };
     if now_unix() + 60 >= token.expires_at {
         let rt = token.refresh_token.ok_or("No refresh token — please re-authenticate")?;
-        let new_token = refresh_access_token(&state.http_client, &rt, dir).await?;
+        let new_token = refresh_access_token(&state.http_client, &rt, &email, dir).await?;
         let access = new_token.access_token.clone();
-        *state.token.lock().unwrap() = Some(new_token);
+        state.tokens.lock().unwrap().insert(email, new_token);
         return Ok(access);
     }
     Ok(token.access_token)
@@ -240,7 +263,7 @@ async fn authenticate(
 
     let mut listener = None;
     let mut port = 0u16;
-    for p in [8080u16, 8888, 9000, 9090, 7777] {
+    for p in [8080u16, 8888, 9000, 9090, 7777, 9999, 8081, 8082] {
         if let Ok(l) = TcpListener::bind(format!("127.0.0.1:{}", p)).await {
             port = p;
             listener = Some(l);
@@ -309,10 +332,12 @@ async fn authenticate(
     let refresh_token = resp["refresh_token"].as_str().map(|s| s.to_string());
     let expires_in = resp["expires_in"].as_u64().unwrap_or(3600);
 
+    let email = get_google_user_email(&state.http_client, &access_token).await?;
     let token = TokenData { access_token, refresh_token, expires_at: now_unix() + expires_in };
-    save_tokens(&token, &dir).await?;
-    *state.token.lock().unwrap() = Some(token);
-    Ok("Authenticated successfully".to_string())
+    save_tokens(&email, &token, &dir).await?;
+    state.tokens.lock().unwrap().insert(email.clone(), token);
+    *state.current_account.lock().unwrap() = Some(email.clone());
+    Ok(email)
 }
 
 #[tauri::command]
@@ -325,15 +350,79 @@ async fn get_auth_status(
 }
 
 #[tauri::command]
+async fn get_current_account(
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    Ok(state.current_account.lock().unwrap().clone())
+}
+
+#[tauri::command]
+async fn get_logged_in_accounts(
+    app: tauri::AppHandle,
+) -> Result<Vec<String>, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let mut accounts = Vec::new();
+    if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("gmail_") && name.ends_with(".json") {
+                let encoded = &name[6..name.len() - 5];
+                if let Ok(email) = urlencoding::decode(encoded) {
+                    accounts.push(email.to_string());
+                }
+            }
+        }
+    }
+    Ok(accounts)
+}
+
+#[tauri::command]
+async fn switch_account(
+    email: String,
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    if load_tokens(&email, &dir).await.is_none() {
+        return Err(format!("No saved session for {}. Please sign in again.", email));
+    }
+    *state.current_account.lock().unwrap() = Some(email);
+    Ok(())
+}
+
+#[tauri::command]
+async fn logout_account(
+    email: String,
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let path = dir.join(token_filename(&email));
+    if path.exists() {
+        tokio::fs::remove_file(path).await.map_err(|e| e.to_string())?;
+    }
+    state.tokens.lock().unwrap().remove(&email);
+    let mut current = state.current_account.lock().unwrap();
+    if current.as_deref() == Some(email.as_str()) {
+        *current = None;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn logout(
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
-    *state.token.lock().unwrap() = None;
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let path = dir.join("tokens.json");
-    if path.exists() {
-        tokio::fs::remove_file(path).await.map_err(|e| e.to_string())?;
+    let email = state.current_account.lock().unwrap().clone();
+    if let Some(email) = email {
+        let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let path = dir.join(token_filename(&email));
+        if path.exists() {
+            tokio::fs::remove_file(path).await.map_err(|e| e.to_string())?;
+        }
+        state.tokens.lock().unwrap().remove(&email);
+        *state.current_account.lock().unwrap() = None;
     }
     Ok(())
 }
@@ -936,12 +1025,17 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
-            token: Mutex::new(None),
+            tokens: Mutex::new(std::collections::HashMap::new()),
+            current_account: Mutex::new(None),
             http_client: reqwest::Client::new(),
         })
         .invoke_handler(tauri::generate_handler![
             authenticate,
             get_auth_status,
+            get_current_account,
+            get_logged_in_accounts,
+            switch_account,
+            logout_account,
             logout,
             fetch_emails,
             fetch_gmail_sent_emails,
