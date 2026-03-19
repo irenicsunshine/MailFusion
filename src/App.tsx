@@ -333,19 +333,13 @@ function GmailTab() {
     setError(null);
     setSignInStatus("Starting…");
 
-    // Listen to live step-by-step events emitted by the Rust backend.
     const unlisten = await listen<string>("auth-status", (ev) => {
       setSignInStatus(ev.payload);
     });
 
     try {
-      // authenticate() — standard gws flow, no email needed upfront:
-      //   1. Check / silently install gws CLI
-      //   2. Run `gws auth login` — Google account picker opens in browser
-      //   3. User picks their account and approves scopes
-      //   4. getProfile discovers the authenticated email automatically
-      //   5. Tokens moved to per-user isolated config dir
-      //   6. Session saved, inbox fetched
+      // authenticate() installs gws + gcloud if needed, runs `gws auth setup`
+      // (browser opens for Google sign-in), verifies access, and returns the inbox.
       const inboxEmails = await invoke<EmailHeader[]>("authenticate");
 
       const verifiedEmail = await invoke<string | null>("get_current_account");
@@ -376,7 +370,7 @@ function GmailTab() {
 
   async function signOutAccount(email: string) {
     try {
-      await invoke("logout_account", { email });
+      await invoke("sign_out", { email });
       const remaining = accounts.filter(a => a !== email);
       removeAccount(email);
       if (currentAccount === email) {
@@ -441,10 +435,7 @@ function GmailTab() {
             </svg>
           </div>
           <h1 className="signin-title">Sign in to Gmail</h1>
-          <p className="signin-subtitle">
-            Your browser will open for secure Google sign-in.
-            Pick any Google account — no typing needed.
-          </p>
+          <p className="signin-subtitle">Your browser will open for secure Google sign-in</p>
 
           {error && (
             <div className="signin-error">
@@ -472,7 +463,7 @@ function GmailTab() {
             {signingIn ? (signInStatus ?? "Working…") : "Sign in with Google"}
           </button>
 
-          {/* Live status strip — real-time updates from Rust auth-status events */}
+          {/* Live status — updates in real time from Rust auth-status events */}
           {signingIn && signInStatus && (
             <div style={{
               marginTop: 14, padding: "10px 16px",
@@ -484,6 +475,7 @@ function GmailTab() {
               {signInStatus}
             </div>
           )}
+
         </div>
       </div>
     );
@@ -593,12 +585,10 @@ function GmailTab() {
 
 // ── Outlook tab ───────────────────────────────────────────────────────────────
 
-const DEFAULT_OUTLOOK_MAILBOX = "agentzeusacs@ie.gt.com";
-
 function OutlookTab() {
   const [folder, setFolder] = useState<"inbox" | "sent">("inbox");
   const [emails, setEmails] = useState<OutlookEmail[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<OutlookEmail | null>(null);
   const [emailBody, setEmailBody] = useState<EmailBody | null>(null);
   const [bodyLoading, setBodyLoading] = useState(false);
@@ -608,14 +598,17 @@ function OutlookTab() {
   const [thread, setThread] = useState<OutlookEmail[]>([]);
   const [threadBodies, setThreadBodies] = useState<Record<string, EmailBody | null>>({});
   const [expandedThreadIds, setExpandedThreadIds] = useState<Set<string>>(new Set());
-  const [mailbox, setMailbox] = useState(DEFAULT_OUTLOOK_MAILBOX);
+  const [mailbox, setMailbox] = useState("");
   const [showChangeEmail, setShowChangeEmail] = useState(false);
   const [inputEmail, setInputEmail] = useState("");
   const [dialogError, setDialogError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => { loadEmails(folder, mailbox); }, [folder]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Only load when a mailbox is set; switching folder re-loads.
+  useEffect(() => {
+    if (mailbox) loadEmails(folder, mailbox);
+  }, [folder, mailbox]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function loadEmails(f: "inbox" | "sent", mb: string) {
     setLoading(true); setError(null); setSelected(null); setEmailBody(null);
@@ -772,6 +765,23 @@ function OutlookTab() {
 
       <div className="main-layout">
         <aside className="email-list" ref={listRef}>
+          {!mailbox ? (
+            /* ── No mailbox set yet ── */
+            <div className="list-placeholder" style={{ flexDirection: "column", gap: 12, padding: 24 }}>
+              <svg width="40" height="40" viewBox="0 0 48 48" fill="none" opacity="0.2">
+                <rect width="48" height="48" rx="8" fill="#0078D4" />
+                <path d="M8 14h32v22H8V14z" fill="white" />
+                <path d="M8 14l16 13L40 14" stroke="#0078D4" strokeWidth="2" fill="none" />
+              </svg>
+              <span style={{ fontSize: 13, color: "#5f6368", textAlign: "center" }}>
+                Enter your Outlook mailbox address to get started
+              </span>
+              <button className="btn-compose" onClick={openChangeDialog} style={{ width: "100%" }}>
+                Sign in to Outlook
+              </button>
+            </div>
+          ) : (
+          <>
           <div className="email-list-header">
             <div className="header-row1">
               <span className="inbox-label" title={mailbox}>
@@ -847,6 +857,8 @@ function OutlookTab() {
                 {!email.is_read && <div className="unread-dot" />}
               </div>
             ))
+          )}
+          </>
           )}
         </aside>
 
