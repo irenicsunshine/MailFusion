@@ -189,6 +189,13 @@ fn session_file(email: &str) -> std::path::PathBuf {
     user_dir(email).join("session.json")
 }
 
+/// Temporary dir used during auth before we know which Google account signed in.
+/// After auth, getProfile discovers the email and the dir is renamed to the
+/// proper per-user location.
+fn staging_dir() -> std::path::PathBuf {
+    mailfusion_config_dir().join("staging")
+}
+
 fn accounts_file() -> std::path::PathBuf {
     mailfusion_config_dir().join("accounts.json")
 }
@@ -243,18 +250,6 @@ fn write_session(email: &str) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// Builds and writes gws_config/config.yaml for the given account.
-fn write_gws_config_yaml(email: &str) -> Result<(), String> {
-    let path = gws_config_dir(email).join("config.yaml");
-    let yaml = format!(
-        "# MailFusion per-user gws configuration\n\
-         # Generated automatically — do not edit manually\n\
-         account: {}\n",
-        email
-    );
-    std::fs::write(&path, yaml).map_err(|e| e.to_string())
-}
-
 // ─── gws subprocess helpers ───────────────────────────────────────────────────
 
 /// Suppress the console window on Windows for every child process.
@@ -299,7 +294,7 @@ fn install_gws() -> Result<(), String> {
 }
 
 /// Runs a gws command that returns JSON on stdout.
-/// GWS_CONFIG_HOME isolates this user's tokens from every other account.
+/// GOOGLE_WORKSPACE_CLI_CONFIG_DIR isolates this user's tokens from every other account.
 fn run_gws_json(
     config_dir: &std::path::Path,
     creds: &GmailCredentials,
@@ -307,7 +302,8 @@ fn run_gws_json(
 ) -> Result<serde_json::Value, String> {
     let mut cmd = std::process::Command::new(GWS_BIN);
     cmd.args(args)
-        .env("GWS_CONFIG_HOME", config_dir)
+        .env("GOOGLE_WORKSPACE_CLI_CONFIG_DIR", config_dir)
+        .env("GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND", "file")
         .env("GOOGLE_WORKSPACE_CLI_CLIENT_ID", &creds.client_id)
         .env("GOOGLE_WORKSPACE_CLI_CLIENT_SECRET", &creds.client_secret)
         .stdout(std::process::Stdio::piped())
@@ -342,8 +338,11 @@ fn open_in_browser(url: &str) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd")
-            .args(["/c", "start", "", url])
+        // cmd.exe interprets `&` in URLs as a command separator, so we use
+        // PowerShell's Start-Process which handles query strings correctly.
+        let ps_cmd = format!("Start-Process '{}'", url.replace('\'', "''"));
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
             .creation_flags(0x08000000)
             .spawn();
     }
@@ -353,17 +352,17 @@ fn open_in_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
-/// Spawns `gws auth login` with stdout piped.
+/// Spawns `gws auth login` with both stdout and stderr piped.
 ///
-/// A background thread reads gws output line by line.  The moment a line
-/// containing `https://` appears (the Google OAuth URL), it is opened in the
-/// system browser via `open_in_browser()` and an `auth-status` event is
-/// emitted.  The calling thread blocks until gws exits — i.e. until the user
-/// finishes the OAuth flow in the browser and gws writes the token to disk.
+/// Two background threads read every output line from gws.
+/// The moment a line containing `https://` appears in either stream,
+/// `open_in_browser()` is called once (AtomicBool guard) and an
+/// `auth-status` event is emitted to the frontend.
 ///
-/// `BROWSER=echo` is set so gws calls `echo <url>` instead of trying to open
-/// the browser itself, guaranteeing the URL lands on stdout regardless of
-/// which platform / browser-opener gws uses internally.
+/// On Linux/macOS `BROWSER=echo` is set so gws calls `echo <url>` which
+/// guarantees the URL lands on stdout.  On Windows `echo` is a cmd.exe
+/// built-in (not an executable), so we skip that env var and instead let
+/// gws open the browser via ShellExecute while we watch stderr for the URL.
 fn run_gws_auth_login(
     config_dir: &std::path::Path,
     creds: &GmailCredentials,
@@ -371,35 +370,53 @@ fn run_gws_auth_login(
 ) -> Result<(), String> {
     use std::io::BufRead;
     use std::process::Stdio;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
     let mut cmd = std::process::Command::new(GWS_BIN);
-    cmd.args(["auth", "login", "--scopes", "gmail"])
-        .env("GWS_CONFIG_HOME", config_dir)
+    cmd.args(["auth", "login", "-s", "gmail"])
+        .env("GOOGLE_WORKSPACE_CLI_CONFIG_DIR", config_dir)
+        .env("GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND", "file")
         .env("GOOGLE_WORKSPACE_CLI_CLIENT_ID", &creds.client_id)
         .env("GOOGLE_WORKSPACE_CLI_CLIENT_SECRET", &creds.client_secret)
-        // BROWSER=echo: when gws tries to open the browser it runs
-        // `echo <url>`, which writes the URL to stdout for us to capture.
-        .env("BROWSER", "echo")
+        // Close stdin so any interactive scope-picker or prompt immediately
+        // receives EOF and gws can proceed without blocking on terminal input.
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    // On Linux/macOS: BROWSER=echo makes gws print the URL to stdout instead
+    // of opening the browser itself — we then open it with open_in_browser().
+    // On Windows: echo is a shell built-in and cannot be used as BROWSER;
+    // gws opens the browser via ShellExecute on its own. We still watch both
+    // stdout and stderr so we can emit the status event when the URL appears.
+    #[cfg(not(windows))]
+    cmd.env("BROWSER", "echo");
+
     no_window(&mut cmd);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start gws auth login: {}", e))?;
 
-    // Drain stdout in a dedicated OS thread so the pipe buffer never fills.
-    // When an https:// URL is detected, open it immediately in the browser.
     let stdout = child.stdout.take().ok_or("Failed to capture gws stdout")?;
-    let app_clone = app.clone();
+    let stderr_stream = child.stderr.take().ok_or("Failed to capture gws stderr")?;
+
+    // Only open the browser once, even if the URL appears in both streams.
+    let browser_opened = Arc::new(AtomicBool::new(false));
+
+    // Thread 1 — stdout
+    let app1 = app.clone();
+    let opened1 = Arc::clone(&browser_opened);
     std::thread::spawn(move || {
         let reader = std::io::BufReader::new(stdout);
         for line in reader.lines() {
-            let line = line.unwrap_or_default();
-            let trimmed = line.trim().to_string();
-            if trimmed.starts_with("https://") {
+            let trimmed = line.unwrap_or_default();
+            let trimmed = trimmed.trim().to_string();
+            if trimmed.starts_with("https://")
+                && !opened1.swap(true, Ordering::SeqCst)
+            {
                 open_in_browser(&trimmed);
-                let _ = app_clone.emit(
+                let _ = app1.emit(
                     "auth-status",
                     "Browser opened — please complete Google sign-in in your browser…",
                 );
@@ -407,7 +424,58 @@ fn run_gws_auth_login(
         }
     });
 
-    // Block until the OAuth round-trip is done and gws exits.
+    // Thread 2 — stderr (gws writes the URL here on Windows / some versions)
+    let app2 = app.clone();
+    let opened2 = Arc::clone(&browser_opened);
+    std::thread::spawn(move || {
+        let reader = std::io::BufReader::new(stderr_stream);
+        for line in reader.lines() {
+            let trimmed = line.unwrap_or_default();
+            let trimmed = trimmed.trim().to_string();
+            if trimmed.starts_with("https://")
+                && !opened2.swap(true, Ordering::SeqCst)
+            {
+                open_in_browser(&trimmed);
+                let _ = app2.emit(
+                    "auth-status",
+                    "Browser opened — please complete Google sign-in in your browser…",
+                );
+            }
+        }
+    });
+
+    // Block until OAuth is complete and gws exits.
+    // Meanwhile emit a heartbeat every 5 s so the frontend shows the app is alive.
+    let app_hb = app.clone();
+    let opened_hb = Arc::clone(&browser_opened);
+    let child_id = child.id();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            if opened_hb.load(Ordering::SeqCst) {
+                let _ = app_hb.emit(
+                    "auth-status",
+                    "Waiting for you to complete sign-in in the browser…",
+                );
+            }
+            // Stop the heartbeat thread once the child exits.
+            // (We detect this by trying to send signal 0 — harmless on all platforms.)
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let alive = std::process::Command::new("tasklist")
+                    .args(["/FI", &format!("PID eq {}", child_id)])
+                    .creation_flags(0x08000000)
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).contains(&child_id.to_string()))
+                    .unwrap_or(false);
+                if !alive { break; }
+            }
+            #[cfg(not(windows))]
+            break; // On Unix the thread just exits after one tick
+        }
+    });
+
     let status = child.wait().map_err(|e| e.to_string())?;
     if status.success() {
         Ok(())
@@ -491,113 +559,120 @@ async fn fetch_gws_inbox(
     Ok(emails)
 }
 
-// ─── Tauri command: authenticate (steps 1–9) ─────────────────────────────────
+// ─── Tauri command: authenticate ─────────────────────────────────────────────
+//
+// Standard OAuth flow — no email address required upfront.
+// The user picks their Google account inside the browser; we discover the
+// email afterwards via getProfile.
+//
+// Step 1  Check / silently install gws CLI
+// Step 2  Load bundled client_secret.json
+// Step 3  Prepare a clean staging config dir (email unknown yet)
+// Step 4  Run `gws auth login --scopes gmail` — browser opens automatically
+// Step 5  Call getProfile to discover which account authenticated
+// Step 6  Rename staging dir → per-user config dir (keys stay intact)
+// Step 7  Write session.json + register account
+// Step 8  Fetch inbox and return to frontend
 
 #[tauri::command]
 async fn authenticate(
-    email: String,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<EmailHeader>, String> {
 
-    // ── Step 1: validate email ────────────────────────────────────────────────
-    let email = email.trim().to_lowercase();
-    if !email.contains('@') || email.split('@').nth(1).map_or(true, |d| !d.contains('.')) {
-        return Err("Please enter a valid email address (e.g. you@gmail.com)".to_string());
-    }
-
-    // ── Step 2: check / install gws CLI ──────────────────────────────────────
-    emit_status(&app, "Checking system requirements…");
+    // ── Step 1: check / install gws CLI ──────────────────────────────────────
+    emit_status(&app, "Checking Google Workspace CLI…");
     let installed = tokio::task::spawn_blocking(gws_is_installed)
         .await
         .unwrap_or(false);
 
     if !installed {
-        emit_status(&app, "Installing Google Workspace CLI (one-time setup)…");
+        emit_status(&app, "Installing Google Workspace CLI (one-time, ~30 s)…");
         tokio::task::spawn_blocking(install_gws)
             .await
             .map_err(|e| e.to_string())??;
         emit_status(&app, "CLI installed successfully…");
     }
 
-    // ── Step 3: load credentials from bundled client_secret.json ─────────────
+    // ── Step 2: load app OAuth credentials from bundled client_secret.json ───
     let resource_dir = app.path().resource_dir().map_err(|e| e.to_string())?;
     let secret_src = find_client_secret(&resource_dir)?;
     let creds = load_client_secret(&secret_src)?;
 
-    // ── Step 4: create per-user isolated folder structure ────────────────────
-    emit_status(&app, "Setting up secure workspace…");
-    let gws_cfg = gws_config_dir(&email);
-    let credentials_dir = gws_cfg.join("credentials");
-    let gws_cfg_clone = gws_cfg.clone();
-    tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(&credentials_dir).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    // ── Step 3: prepare a clean staging config dir ────────────────────────────
+    // We use a staging dir because we don't know the email yet.
+    // gws stores auth tokens + .encryption_key here during the OAuth flow.
+    emit_status(&app, "Preparing sign-in…");
+    let staging = staging_dir();
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging).ok();
+    }
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
 
-    // ── Step 5: copy client_secret.json into user's gws_config folder ────────
-    emit_status(&app, "Configuring credentials…");
-    let secret_dst = gws_cfg.join("client_secret.json");
-    std::fs::copy(&secret_src, &secret_dst)
-        .map_err(|e| format!("Failed to copy credentials: {}", e))?;
+    // Copy client_secret.json into staging so gws finds app credentials there.
+    std::fs::copy(&secret_src, staging.join("client_secret.json"))
+        .map_err(|e| format!("Failed to stage credentials: {}", e))?;
 
-    // ── Step 6: write config.yaml ─────────────────────────────────────────────
-    let email_clone = email.clone();
-    tokio::task::spawn_blocking(move || write_gws_config_yaml(&email_clone))
-        .await
-        .map_err(|e| e.to_string())??;
-
-    // ── Step 7: spawn gws auth login — browser opens automatically ────────────
-    // run_gws_auth_login reads gws stdout, finds the https:// URL, and calls
-    // open_in_browser(). BROWSER=echo ensures the URL appears on stdout.
-    emit_status(&app, "Starting Google sign-in…");
-    let gws_cfg_for_login = gws_cfg_clone.clone();
+    // ── Step 4: run gws auth login — Google account picker opens in browser ──
+    emit_status(&app, "Opening Google sign-in in your browser…");
+    let staging_for_login = staging.clone();
     let creds_for_login = creds.clone();
     let app_for_login = app.clone();
     tokio::task::spawn_blocking(move || {
-        run_gws_auth_login(&gws_cfg_for_login, &creds_for_login, &app_for_login)
+        run_gws_auth_login(&staging_for_login, &creds_for_login, &app_for_login)
     })
     .await
     .map_err(|e| e.to_string())??;
-    emit_status(&app, "Sign-in completed…");
 
-    // ── Step 8: verify with gws gmail users getProfile ────────────────────────
-    emit_status(&app, "Verifying Gmail access…");
-    let gws_cfg_for_verify = gws_cfg.clone();
-    let creds_for_verify = creds.clone();
+    // ── Step 5: discover which account just authenticated ─────────────────────
+    emit_status(&app, "Verifying your Google account…");
+    let staging_for_profile = staging.clone();
+    let creds_for_profile = creds.clone();
     let params = serde_json::json!({ "userId": "me" }).to_string();
     let profile = tokio::task::spawn_blocking(move || {
         run_gws_json(
-            &gws_cfg_for_verify,
-            &creds_for_verify,
+            &staging_for_profile,
+            &creds_for_profile,
             &["gmail", "users", "getProfile", "--params", &params],
         )
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    let verified_email = profile["emailAddress"]
+    let email = profile["emailAddress"]
         .as_str()
-        .ok_or("Could not read email from Google")?
-        .to_string();
+        .ok_or("Could not read your email address from Google")?
+        .trim()
+        .to_lowercase();
 
-    // ── Step 9: write session.json + save state ───────────────────────────────
+    // ── Step 6: rename staging dir → per-user config dir ─────────────────────
+    // Renaming keeps .encryption_key next to credentials.json so gws can
+    // still decrypt the stored tokens after the move.
+    emit_status(&app, "Setting up your account…");
+    let user_cfg = gws_config_dir(&email);
+    if let Some(parent) = user_cfg.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if user_cfg.exists() {
+        std::fs::remove_dir_all(&user_cfg).ok();
+    }
+    std::fs::rename(&staging, &user_cfg)
+        .map_err(|e| format!("Failed to save account config: {}", e))?;
+
+    // ── Step 7: write session.json + register account ─────────────────────────
     emit_status(&app, "Saving session…");
-    let ve = verified_email.clone();
-    tokio::task::spawn_blocking(move || write_session(&ve))
+    let email_for_session = email.clone();
+    tokio::task::spawn_blocking(move || write_session(&email_for_session))
         .await
         .map_err(|e| e.to_string())??;
 
-    add_account(&verified_email)?;
+    add_account(&email)?;
     *state.gmail_creds.lock().unwrap() = Some(creds.clone());
-    *state.current_account.lock().unwrap() = Some(verified_email.clone());
+    *state.current_account.lock().unwrap() = Some(email.clone());
 
-    // ── Step 10: fetch inbox so the UI can render immediately ─────────────────
+    // ── Step 8: fetch inbox so the UI renders immediately ─────────────────────
     emit_status(&app, "Loading your inbox…");
-    let inbox = fetch_gws_inbox(&verified_email, creds, "INBOX", 25).await?;
-
-    Ok(inbox)
+    fetch_gws_inbox(&email, creds, "INBOX", 25).await
 }
 
 // ─── Tauri command: restore_session ──────────────────────────────────────────
@@ -607,6 +682,15 @@ async fn restore_session(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
+    // If gws is not installed there are no saved sessions to restore.
+    // Skip immediately to avoid hanging on a missing binary.
+    let installed = tokio::task::spawn_blocking(gws_is_installed)
+        .await
+        .unwrap_or(false);
+    if !installed {
+        return Err("no_session".to_string());
+    }
+
     // Load credentials from bundled resources so we can verify each session
     let resource_dir = app.path().resource_dir().map_err(|e| e.to_string())?;
     let secret_path = find_client_secret(&resource_dir)?;

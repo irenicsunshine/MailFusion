@@ -293,9 +293,6 @@ function GmailTab() {
   const [authLoading, setAuthLoading] = useState(true);
   const [signingIn, setSigningIn] = useState(false);
   const [signInStatus, setSignInStatus] = useState<string | null>(null);
-  // Email address the user types before clicking sign-in
-  const [emailInput, setEmailInput] = useState("");
-  const [emailInputError, setEmailInputError] = useState<string | null>(null);
   const [folder, setFolder] = useState<"inbox" | "sent">("inbox");
   const [emails, setEmails] = useState<EmailHeader[]>([]);
   const [emailsLoading, setEmailsLoading] = useState(false);
@@ -306,7 +303,6 @@ function GmailTab() {
   const [error, setError] = useState<string | null>(null);
   const [showCompose, setShowCompose] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
-  const emailInputRef = useRef<HTMLInputElement>(null);
 
   // On mount: try to restore an existing gws session.
   // restore_session() reads session.json files and verifies each one with gws.
@@ -332,48 +328,25 @@ function GmailTab() {
     }
   }
 
-  // Validate the typed email before sending to the backend.
-  function validateEmail(v: string): string | null {
-    const t = v.trim();
-    if (!t) return "Please enter your Gmail address";
-    if (!t.includes("@") || !t.split("@")[1]?.includes("."))
-      return "Enter a valid email address (e.g. you@gmail.com)";
-    return null;
-  }
-
   async function signIn() {
-    // Frontend validation first — instant feedback without a round-trip
-    const err = validateEmail(emailInput);
-    if (err) { setEmailInputError(err); emailInputRef.current?.focus(); return; }
-    setEmailInputError(null);
-
     setSigningIn(true);
     setError(null);
     setSignInStatus("Starting…");
 
-    // Subscribe to live step-by-step events from the Rust backend.
-    // The backend emits "auth-status" at every phase so the user always
-    // knows what is happening — nothing runs in a hidden terminal.
+    // Listen to live step-by-step events emitted by the Rust backend.
     const unlisten = await listen<string>("auth-status", (ev) => {
       setSignInStatus(ev.payload);
     });
 
     try {
-      // authenticate() does the full 9-step flow:
-      //   1. Validates email format
-      //   2. Checks / installs gws CLI silently via npm
-      //   3. Creates per-user isolated config directory
-      //   4. Spawns `gws auth login` — reads its stdout for the OAuth URL
-      //   5. Opens that URL automatically in the system browser
-      //   6. Waits for gws to exit (user completes OAuth in browser)
-      //   7. Verifies access with `gws gmail users getProfile`
-      //   8. Writes session.json
-      //   9. Fetches the first 25 inbox messages
-      //
-      // Returns Vec<EmailHeader> so we can render immediately.
-      const inboxEmails = await invoke<EmailHeader[]>("authenticate", {
-        email: emailInput.trim(),
-      });
+      // authenticate() — standard gws flow, no email needed upfront:
+      //   1. Check / silently install gws CLI
+      //   2. Run `gws auth login` — Google account picker opens in browser
+      //   3. User picks their account and approves scopes
+      //   4. getProfile discovers the authenticated email automatically
+      //   5. Tokens moved to per-user isolated config dir
+      //   6. Session saved, inbox fetched
+      const inboxEmails = await invoke<EmailHeader[]>("authenticate");
 
       const verifiedEmail = await invoke<string | null>("get_current_account");
       if (verifiedEmail) {
@@ -468,30 +441,10 @@ function GmailTab() {
             </svg>
           </div>
           <h1 className="signin-title">Sign in to Gmail</h1>
-          <p className="signin-subtitle">Enter your Gmail address to get started</p>
-
-          {/* Email address input — validated before any backend call */}
-          <div style={{ width: "100%", marginBottom: 4 }}>
-            <input
-              ref={emailInputRef}
-              type="email"
-              className={`dialog-input${emailInputError ? " dialog-input-error" : ""}`}
-              placeholder="you@gmail.com"
-              value={emailInput}
-              disabled={signingIn}
-              onChange={e => { setEmailInput(e.target.value); setEmailInputError(null); }}
-              onKeyDown={e => e.key === "Enter" && !signingIn && signIn()}
-              style={{ width: "100%", boxSizing: "border-box", fontSize: 14 }}
-            />
-            {emailInputError && (
-              <div className="dialog-error" style={{ marginTop: 6 }}>
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#d93025" strokeWidth="2">
-                  <circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" />
-                </svg>
-                {emailInputError}
-              </div>
-            )}
-          </div>
+          <p className="signin-subtitle">
+            Your browser will open for secure Google sign-in.
+            Pick any Google account — no typing needed.
+          </p>
 
           {error && (
             <div className="signin-error">
@@ -503,7 +456,7 @@ function GmailTab() {
           <button
             className="signin-btn"
             onClick={signIn}
-            disabled={signingIn || !emailInput.trim()}
+            disabled={signingIn}
             style={{ marginTop: 8 }}
           >
             {signingIn ? (
@@ -519,7 +472,7 @@ function GmailTab() {
             {signingIn ? (signInStatus ?? "Working…") : "Sign in with Google"}
           </button>
 
-          {/* Live status — updates in real time from Rust auth-status events */}
+          {/* Live status strip — real-time updates from Rust auth-status events */}
           {signingIn && signInStatus && (
             <div style={{
               marginTop: 14, padding: "10px 16px",
@@ -530,12 +483,6 @@ function GmailTab() {
               <div className="splash-spinner small" style={{ width: 12, height: 12, flexShrink: 0 }} />
               {signInStatus}
             </div>
-          )}
-
-          {!signingIn && (
-            <p className="signin-hint">
-              Your browser will open automatically for secure Google sign-in
-            </p>
           )}
         </div>
       </div>
