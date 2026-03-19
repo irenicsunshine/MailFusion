@@ -11,6 +11,9 @@ lerna-debug.log*
 .env
 src-tauri/.env
 
+# Google OAuth credentials — populate locally, never commit
+src-tauri/resources/client_secret.json
+
 node_modules
 dist
 dist-ssr

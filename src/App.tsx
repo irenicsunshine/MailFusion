@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { EmailHeader, EmailBody, OutlookEmail } from "./types";
 import ComposeModal from "./ComposeModal";
 import { useAccountStore } from "./store";
@@ -291,6 +292,10 @@ function GmailTab() {
     useAccountStore();
   const [authLoading, setAuthLoading] = useState(true);
   const [signingIn, setSigningIn] = useState(false);
+  const [signInStatus, setSignInStatus] = useState<string | null>(null);
+  // Email address the user types before clicking sign-in
+  const [emailInput, setEmailInput] = useState("");
+  const [emailInputError, setEmailInputError] = useState<string | null>(null);
   const [folder, setFolder] = useState<"inbox" | "sent">("inbox");
   const [emails, setEmails] = useState<EmailHeader[]>([]);
   const [emailsLoading, setEmailsLoading] = useState(false);
@@ -301,40 +306,90 @@ function GmailTab() {
   const [error, setError] = useState<string | null>(null);
   const [showCompose, setShowCompose] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
+  const emailInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => { loadAccounts(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // On mount: try to restore an existing gws session.
+  // restore_session() reads session.json files and verifies each one with gws.
+  // If a valid session exists, the inbox loads without any sign-in screen.
+  useEffect(() => { init(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (currentAccount) loadEmails(folder);
   }, [folder, currentAccount]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  async function loadAccounts() {
+  async function init() {
     setAuthLoading(true);
     try {
-      const [accs, current] = await Promise.all([
-        invoke<string[]>("get_logged_in_accounts"),
-        invoke<string | null>("get_current_account"),
-      ]);
+      // restore_session returns the email if a valid gws session exists
+      const restoredEmail = await invoke<string>("restore_session");
+      const accs = await invoke<string[]>("get_logged_in_accounts");
       setAccounts(accs);
-      if (current) {
-        setCurrentAccount(current);
-      } else if (accs.length > 0) {
-        await invoke("switch_account", { email: accs[0] });
-        setCurrentAccount(accs[0]);
-      }
-    } catch (e) { setError(String(e)); }
-    finally { setAuthLoading(false); }
+      setCurrentAccount(restoredEmail);
+    } catch {
+      // "no_session" or any error → show the sign-in screen
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  // Validate the typed email before sending to the backend.
+  function validateEmail(v: string): string | null {
+    const t = v.trim();
+    if (!t) return "Please enter your Gmail address";
+    if (!t.includes("@") || !t.split("@")[1]?.includes("."))
+      return "Enter a valid email address (e.g. you@gmail.com)";
+    return null;
   }
 
   async function signIn() {
-    setSigningIn(true); setError(null);
+    // Frontend validation first — instant feedback without a round-trip
+    const err = validateEmail(emailInput);
+    if (err) { setEmailInputError(err); emailInputRef.current?.focus(); return; }
+    setEmailInputError(null);
+
+    setSigningIn(true);
+    setError(null);
+    setSignInStatus("Starting…");
+
+    // Subscribe to live step-by-step events from the Rust backend.
+    // The backend emits "auth-status" at every phase so the user always
+    // knows what is happening — nothing runs in a hidden terminal.
+    const unlisten = await listen<string>("auth-status", (ev) => {
+      setSignInStatus(ev.payload);
+    });
+
     try {
-      const email = await invoke<string>("authenticate");
-      setCurrentAccount(email);
-      addAccount(email);
-      loadEmails("inbox");
-    } catch (e) { setError(String(e)); }
-    finally { setSigningIn(false); }
+      // authenticate() does the full 9-step flow:
+      //   1. Validates email format
+      //   2. Checks / installs gws CLI silently via npm
+      //   3. Creates per-user isolated config directory
+      //   4. Spawns `gws auth login` — reads its stdout for the OAuth URL
+      //   5. Opens that URL automatically in the system browser
+      //   6. Waits for gws to exit (user completes OAuth in browser)
+      //   7. Verifies access with `gws gmail users getProfile`
+      //   8. Writes session.json
+      //   9. Fetches the first 25 inbox messages
+      //
+      // Returns Vec<EmailHeader> so we can render immediately.
+      const inboxEmails = await invoke<EmailHeader[]>("authenticate", {
+        email: emailInput.trim(),
+      });
+
+      const verifiedEmail = await invoke<string | null>("get_current_account");
+      if (verifiedEmail) {
+        setCurrentAccount(verifiedEmail);
+        addAccount(verifiedEmail);
+      }
+      setEmails(inboxEmails);
+      setFolder("inbox");
+      setSignInStatus(null);
+    } catch (e) {
+      setError(String(e));
+      setSignInStatus(null);
+    } finally {
+      unlisten();
+      setSigningIn(false);
+    }
   }
 
   async function switchAccount(email: string) {
@@ -400,7 +455,7 @@ function GmailTab() {
     return <div className="tab-loading"><div className="splash-spinner" /></div>;
   }
 
-  // No accounts — show sign in screen
+  // No session → show sign-in screen
   if (accounts.length === 0) {
     return (
       <div className="signin-screen">
@@ -413,23 +468,75 @@ function GmailTab() {
             </svg>
           </div>
           <h1 className="signin-title">Sign in to Gmail</h1>
-          <p className="signin-subtitle">Connect your Google account to read your inbox</p>
+          <p className="signin-subtitle">Enter your Gmail address to get started</p>
+
+          {/* Email address input — validated before any backend call */}
+          <div style={{ width: "100%", marginBottom: 4 }}>
+            <input
+              ref={emailInputRef}
+              type="email"
+              className={`dialog-input${emailInputError ? " dialog-input-error" : ""}`}
+              placeholder="you@gmail.com"
+              value={emailInput}
+              disabled={signingIn}
+              onChange={e => { setEmailInput(e.target.value); setEmailInputError(null); }}
+              onKeyDown={e => e.key === "Enter" && !signingIn && signIn()}
+              style={{ width: "100%", boxSizing: "border-box", fontSize: 14 }}
+            />
+            {emailInputError && (
+              <div className="dialog-error" style={{ marginTop: 6 }}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#d93025" strokeWidth="2">
+                  <circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" />
+                </svg>
+                {emailInputError}
+              </div>
+            )}
+          </div>
+
           {error && (
             <div className="signin-error">
               <span>{error}</span>
               <button className="icon-close" onClick={() => setError(null)}>✕</button>
             </div>
           )}
-          <button className="signin-btn" onClick={signIn} disabled={signingIn}>
-            <svg width="18" height="18" viewBox="0 0 48 48">
-              <path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.2l6.8-6.8C35.8 2.5 30.3 0 24 0 14.6 0 6.6 5.4 2.7 13.3l7.9 6.1C12.5 13.1 17.8 9.5 24 9.5z" />
-              <path fill="#34A853" d="M46.1 24.5c0-1.6-.1-3.1-.4-4.5H24v8.5h12.4c-.5 2.8-2.1 5.2-4.5 6.8l7 5.4C42.9 37 46.1 31.2 46.1 24.5z" />
-              <path fill="#FBBC05" d="M10.6 28.6A14.6 14.6 0 0 1 9.5 24c0-1.6.3-3.1.7-4.6L2.3 13.3A24 24 0 0 0 0 24c0 3.9.9 7.5 2.7 10.7l7.9-6.1z" />
-              <path fill="#4285F4" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7-5.4c-2.1 1.4-4.8 2.2-8.9 2.2-6.2 0-11.5-3.6-13.4-9.4l-7.9 6.1C6.6 42.6 14.6 48 24 48z" />
-            </svg>
-            {signingIn ? "Opening browser…" : "Sign in with Google"}
+
+          <button
+            className="signin-btn"
+            onClick={signIn}
+            disabled={signingIn || !emailInput.trim()}
+            style={{ marginTop: 8 }}
+          >
+            {signingIn ? (
+              <div className="splash-spinner small" style={{ width: 18, height: 18, flexShrink: 0 }} />
+            ) : (
+              <svg width="18" height="18" viewBox="0 0 48 48" style={{ flexShrink: 0 }}>
+                <path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.2l6.8-6.8C35.8 2.5 30.3 0 24 0 14.6 0 6.6 5.4 2.7 13.3l7.9 6.1C12.5 13.1 17.8 9.5 24 9.5z" />
+                <path fill="#34A853" d="M46.1 24.5c0-1.6-.1-3.1-.4-4.5H24v8.5h12.4c-.5 2.8-2.1 5.2-4.5 6.8l7 5.4C42.9 37 46.1 31.2 46.1 24.5z" />
+                <path fill="#FBBC05" d="M10.6 28.6A14.6 14.6 0 0 1 9.5 24c0-1.6.3-3.1.7-4.6L2.3 13.3A24 24 0 0 0 0 24c0 3.9.9 7.5 2.7 10.7l7.9-6.1z" />
+                <path fill="#4285F4" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7-5.4c-2.1 1.4-4.8 2.2-8.9 2.2-6.2 0-11.5-3.6-13.4-9.4l-7.9 6.1C6.6 42.6 14.6 48 24 48z" />
+              </svg>
+            )}
+            {signingIn ? (signInStatus ?? "Working…") : "Sign in with Google"}
           </button>
-          <p className="signin-hint">Your browser will open for secure Google authentication</p>
+
+          {/* Live status — updates in real time from Rust auth-status events */}
+          {signingIn && signInStatus && (
+            <div style={{
+              marginTop: 14, padding: "10px 16px",
+              background: "rgba(26,115,232,0.08)", borderRadius: 8,
+              fontSize: 12, color: "#1a73e8",
+              display: "flex", alignItems: "center", gap: 8,
+            }}>
+              <div className="splash-spinner small" style={{ width: 12, height: 12, flexShrink: 0 }} />
+              {signInStatus}
+            </div>
+          )}
+
+          {!signingIn && (
+            <p className="signin-hint">
+              Your browser will open automatically for secure Google sign-in
+            </p>
+          )}
         </div>
       </div>
     );
