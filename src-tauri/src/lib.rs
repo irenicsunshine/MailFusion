@@ -1333,7 +1333,7 @@ async fn fetch_outlook_emails(
         .to_string();
     let mb = mb_owned.as_str();
     let mut url = format!(
-        "{}/users/{}/messages?$top=999\
+        "{}/users/{}/mailFolders/inbox/messages?$top=999\
          &$select=id,subject,from,toRecipients,receivedDateTime,bodyPreview,isRead,conversationId",
         GRAPH_API_BASE, mb
     );
