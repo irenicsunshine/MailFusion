@@ -4,9 +4,11 @@ import { invoke } from "@tauri-apps/api/core";
 interface ComposeModalProps {
   onClose: () => void;
   provider?: "gmail" | "outlook";
+  mailbox?: string;
   defaultTo?: string;
   defaultSubject?: string;
   defaultBody?: string;
+  defaultQuote?: string;
 }
 
 type SendState = "idle" | "sending" | "sent" | "error";
@@ -14,27 +16,37 @@ type SendState = "idle" | "sending" | "sent" | "error";
 export default function ComposeModal({
   onClose,
   provider = "outlook",
+  mailbox = "",
   defaultTo = "",
   defaultSubject = "",
   defaultBody = "",
+  defaultQuote = "",
 }: ComposeModalProps) {
   const [to, setTo] = useState(defaultTo);
   const [cc, setCc] = useState("");
-  const [showCc, setShowCc] = useState(false);
   const [subject, setSubject] = useState(defaultSubject);
   const [sendState, setSendState] = useState<SendState>("idle");
   const [errorMsg, setErrorMsg] = useState("");
   const [minimized, setMinimized] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [bodyEmpty, setBodyEmpty] = useState(!defaultBody);
+  const [showQuote, setShowQuote] = useState(false);
 
   const toRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (bodyRef.current && defaultBody) {
-      bodyRef.current.innerHTML = defaultBody;
-      setBodyEmpty(false);
+    // Set body HTML on mount. Use requestAnimationFrame to ensure the
+    // contentEditable div is fully painted before writing innerHTML —
+    // avoids the content silently disappearing in some Chromium/Tauri builds.
+    if (defaultBody) {
+      const apply = () => {
+        if (bodyRef.current) {
+          bodyRef.current.innerHTML = defaultBody;
+          setBodyEmpty(false);
+        }
+      };
+      requestAnimationFrame(apply);
     }
     if (!defaultTo) toRef.current?.focus();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -54,6 +66,8 @@ export default function ComposeModal({
     if (!subject.trim()) { setErrorMsg("Subject is required."); return; }
 
     const bodyHtml = bodyRef.current?.innerHTML ?? "";
+    // Always append the quoted body to the sent email even if collapsed in compose
+    const fullBody = defaultQuote ? `${bodyHtml}${defaultQuote}` : bodyHtml;
     setSendState("sending");
     setErrorMsg("");
 
@@ -62,8 +76,9 @@ export default function ComposeModal({
       await invoke(cmd, {
         to: to.trim(),
         subject: subject.trim(),
-        body: bodyHtml,
+        body: fullBody,
         cc: cc.trim() || null,
+        ...(provider === "outlook" ? { mailbox: mailbox || null } : {}),
       });
       setSendState("sent");
       setTimeout(onClose, 1200);
@@ -143,17 +158,12 @@ export default function ComposeModal({
                 <span className="compose-field-label">To</span>
                 <input ref={toRef} type="email" value={to} onChange={e => setTo(e.target.value)}
                   placeholder="Recipients" className="compose-field-input" />
-                {!showCc && (
-                  <button className="compose-cc-toggle" onClick={() => setShowCc(true)}>Cc</button>
-                )}
               </div>
-              {showCc && (
-                <div className="compose-field-row">
-                  <span className="compose-field-label">Cc</span>
-                  <input type="email" value={cc} onChange={e => setCc(e.target.value)}
-                    placeholder="Cc recipients" className="compose-field-input" autoFocus />
-                </div>
-              )}
+              <div className="compose-field-row">
+                <span className="compose-field-label">Cc</span>
+                <input type="email" value={cc} onChange={e => setCc(e.target.value)}
+                  placeholder="Cc recipients" className="compose-field-input" />
+              </div>
               <div className="compose-field-row">
                 <span className="compose-field-label">Subject</span>
                 <input type="text" value={subject} onChange={e => setSubject(e.target.value)}
@@ -167,6 +177,25 @@ export default function ComposeModal({
               <div ref={bodyRef} contentEditable suppressContentEditableWarning
                 onInput={handleBodyInput} className="compose-body" />
             </div>
+
+            {/* ── Quoted body toggle ── */}
+            {defaultQuote && (
+              <div className="compose-quote-section">
+                <button
+                  className="compose-quote-toggle"
+                  title={showQuote ? "Hide quoted text" : "Show quoted text"}
+                  onClick={() => setShowQuote(q => !q)}
+                >
+                  · · ·
+                </button>
+                {showQuote && (
+                  <div
+                    className="compose-quote-body"
+                    dangerouslySetInnerHTML={{ __html: defaultQuote }}
+                  />
+                )}
+              </div>
+            )}
 
             {errorMsg && <p className="compose-error">{errorMsg}</p>}
 

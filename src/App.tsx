@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import type { EmailHeader, EmailBody, OutlookEmail } from "./types";
 import ComposeModal from "./ComposeModal";
 import { useAccountStore } from "./store";
@@ -58,24 +59,195 @@ function formatDate(dateStr: string): string {
   }
 }
 
+/// Intercept all link clicks inside an email iframe and open them in the
+/// system browser via the Tauri opener plugin.
+/// Must run in the parent (React) context because the iframe sandbox does not
+/// allow scripts or popups.
+function setupIframeLinks(iframe: HTMLIFrameElement) {
+  const doc = iframe.contentDocument;
+  if (!doc) return;
+  doc.querySelectorAll<HTMLAnchorElement>("a[href]").forEach((link) => {
+    link.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const href = link.getAttribute("href") ?? "";
+      if (href) openUrl(href).catch(() => {});
+    });
+  });
+}
+
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function extractBodyContent(html: string): string {
+  // If a full HTML document, pull out only the <body> inner content
+  const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+  if (bodyMatch) return bodyMatch[1];
+  // Strip any remaining <html>/<head>/<body> wrappers but keep inner content
+  return html.replace(/<\/?(html|head|body)[^>]*>/gi, "");
+}
+
+function buildQuotedBody(msg: ThreadItem, body: EmailBody | null | undefined): string {
+  let content = "";
+  if (body?.plain) {
+    // Plain text is safest in a contentEditable div — escape HTML entities and convert newlines
+    const escaped = body.plain
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/\n/g, "<br>");
+    content = `<div style="font-family:inherit;font-size:13px">${escaped}</div>`;
+  } else if (body?.html) {
+    content = extractBodyContent(body.html);
+  }
+  return (
+    `<br><br>` +
+    `<div style="border-left:2px solid #dadce0;padding-left:12px;color:#5f6368;margin-top:8px">` +
+    `<div style="margin-bottom:6px;font-size:12px;color:#80868b">` +
+    `On ${formatDate(msg.date)}, <b>${msg.from}</b> wrote:</div>` +
+    content +
+    `</div>`
+  );
+}
+
 // ── Thread message type ───────────────────────────────────────────────────────
 
-type ThreadItem = { id: string; from: string; date: string; subject: string; snippet: string };
+type ThreadItem = { id: string; from: string; to?: string; date: string; subject: string; snippet: string; is_read?: boolean };
+
+// ── Thread message row/card ───────────────────────────────────────────────────
+
+function GmailThreadMsg({
+  msg, expanded, body, onToggle, onReply,
+}: {
+  msg: ThreadItem;
+  expanded: boolean;
+  body: EmailBody | null | undefined;
+  onToggle: () => void;
+  onReply?: () => void;
+}) {
+  const { name: fromName, email: fromEmail } = parseSender(msg.from);
+  const isUnread = msg.is_read === false;
+
+  if (!expanded) {
+    return (
+      <div onClick={onToggle} className="tmsg-row">
+        <Avatar from={msg.from} size={32} />
+        <span className={`tmsg-sender${isUnread ? " tmsg-sender--unread" : ""}`}>{fromName}</span>
+        <span className="tmsg-snippet">{msg.snippet}</span>
+        <span className="tmsg-date">{formatDate(msg.date)}</span>
+        {isUnread && <div className="tmsg-unread-dot" />}
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="tmsg-chevron">
+          <polyline points="6 9 12 15 18 9" />
+        </svg>
+      </div>
+    );
+  }
+
+  return (
+    <div className="tmsg-card">
+      <div onClick={onToggle} className="tmsg-card-header">
+        <Avatar from={msg.from} size={40} />
+        <div className="tmsg-card-meta">
+          <div className="tmsg-card-meta-top">
+            <span className="tmsg-card-name">{fromName}</span>
+            <span className="tmsg-card-email">&lt;{fromEmail}&gt;</span>
+            <span className="tmsg-card-date">{formatDate(msg.date)}</span>
+          </div>
+          {msg.to && <div className="tmsg-card-to">to {msg.to}</div>}
+        </div>
+        <div className="tmsg-card-actions" onClick={e => e.stopPropagation()}>
+          <button className="toolbar-icon-btn" title="Reply" onClick={() => onReply?.()}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <polyline points="9 17 4 12 9 7" /><path d="M20 18v-2a4 4 0 0 0-4-4H4" />
+            </svg>
+          </button>
+          <button className="toolbar-icon-btn" title="More">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <circle cx="12" cy="5" r="1.5" fill="currentColor" stroke="none" />
+              <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
+              <circle cx="12" cy="19" r="1.5" fill="currentColor" stroke="none" />
+            </svg>
+          </button>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ color: 'var(--text-faint)', marginLeft: 2 }}>
+            <polyline points="18 15 12 9 6 15" />
+          </svg>
+        </div>
+      </div>
+
+      <div className="tmsg-card-body" onClick={e => e.stopPropagation()}>
+        {body === null ? (
+          <div className="body-loading">
+            <div className="splash-spinner small" /><span>Loading…</span>
+          </div>
+        ) : body ? (
+          <>
+            {body.html ? (
+              <iframe
+                srcDoc={body.html}
+                className="tmsg-iframe"
+                sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+                title="email-body"
+                onLoad={e => {
+                  const f = e.currentTarget;
+                  setupIframeLinks(f);
+                  try {
+                    const doc = f.contentDocument;
+                    if (doc) {
+                      const style = doc.createElement('style');
+                      style.textContent = 'html,body{overflow:hidden!important;margin:0;padding:0;}';
+                      (doc.head || doc.documentElement).appendChild(style);
+                    }
+                    const h = f.contentDocument?.documentElement?.scrollHeight
+                      ?? f.contentDocument?.body?.scrollHeight ?? 0;
+                    if (h > 0) f.style.height = h + 24 + 'px';
+                  } catch { /* cross-origin guard */ }
+                }}
+              />
+            ) : (
+              <pre className="email-plain">{body.plain || ""}</pre>
+            )}
+            {body.attachments.length > 0 && (
+              <div className="attachments-section">
+                <div className="attachments-header">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66L9.41 17.41a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                  </svg>
+                  {body.attachments.length} ATTACHMENT{body.attachments.length > 1 ? "S" : ""}
+                </div>
+                <div className="attachments-grid">
+                  {body.attachments.map(att => (
+                    <div key={att.id} className="attachment-chip">
+                      <div className="attachment-icon">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#1a73e8" strokeWidth="2">
+                          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                          <polyline points="14 2 14 8 20 8" />
+                        </svg>
+                      </div>
+                      <div className="attachment-info">
+                        <span className="attachment-name">{att.name}</span>
+                        <span className="attachment-size">{formatFileSize(att.size)}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
+        ) : null}
+      </div>
+    </div>
+  );
+}
 
 // ── Reading pane (shared between Gmail + Outlook) ────────────────────────────
 
+type ComposeInitial = { to: string; subject: string; body: string; quote?: string };
+
 function ReadingPane({
   selected,
-  emailBody,
-  bodyLoading,
-  viewMode,
-  setViewMode,
   onClose,
   thread,
   threadBodies,
@@ -83,12 +255,11 @@ function ReadingPane({
   onExpandThread,
   isRead,
   onToggleRead,
+  onReply,
+  onReplyAll,
+  onForward,
 }: {
   selected: { subject: string; from: string; date: string } | null;
-  emailBody: EmailBody | null;
-  bodyLoading: boolean;
-  viewMode: "formatted" | "plain";
-  setViewMode: (m: "formatted" | "plain") => void;
   onClose: () => void;
   thread?: ThreadItem[];
   threadBodies?: Record<string, EmailBody | null>;
@@ -96,7 +267,13 @@ function ReadingPane({
   onExpandThread?: (id: string) => void;
   isRead?: boolean;
   onToggleRead?: () => void;
+  onReply?: (d: ComposeInitial) => void;
+  onReplyAll?: (d: ComposeInitial) => void;
+  onForward?: (d: ComposeInitial) => void;
 }) {
+  const [showAllThread, setShowAllThread] = useState(false);
+  useEffect(() => { setShowAllThread(false); }, [thread]);
+
   if (!selected) {
     return (
       <div className="reading-empty">
@@ -109,13 +286,6 @@ function ReadingPane({
       </div>
     );
   }
-
-  const hasHtml = !!emailBody?.html;
-  const hasPlain = !!emailBody?.plain;
-  const bodyContent =
-    viewMode === "formatted"
-      ? emailBody?.html || emailBody?.plain || ""
-      : emailBody?.plain || emailBody?.html || "";
 
   return (
     <div className="reading-content">
@@ -166,121 +336,121 @@ function ReadingPane({
         </div>
       </div>
 
-      <h2 className="reading-subject">{selected.subject || "(no subject)"}</h2>
-
-      <div className="sender-card">
-        <Avatar from={selected.from} size={44} />
-        <div className="sender-info">
-          <div className="sender-name-row">
-            <strong className="sender-name">{parseSender(selected.from).name}</strong>
-            <span className="sender-email">&lt;{parseSender(selected.from).email}&gt;</span>
-          </div>
-          <div className="sender-meta">to me · {formatDate(selected.date)}</div>
-        </div>
-      </div>
-
-      <div className="reading-divider" />
-
-      {hasHtml && hasPlain && (
-        <div className="format-tabs">
-          <button
-            className={`format-tab${viewMode === "formatted" ? " active" : ""}`}
-            onClick={() => setViewMode("formatted")}
-          >
-            Formatted
-          </button>
-          <button
-            className={`format-tab${viewMode === "plain" ? " active" : ""}`}
-            onClick={() => setViewMode("plain")}
-          >
-            Plain text
-          </button>
-        </div>
-      )}
+      <h2 className="reading-subject">
+        {selected.subject || "(no subject)"}
+        {thread && thread.length > 1 && (
+          <span className="thread-count-badge">{thread.length}</span>
+        )}
+      </h2>
 
       <div className="reading-scroll">
-        <div className="reading-body">
-          {bodyLoading ? (
-            <div className="body-loading">
-              <div className="splash-spinner small" />
-              <span>Loading…</span>
-            </div>
-          ) : viewMode === "formatted" && hasHtml ? (
-            <iframe srcDoc={bodyContent} sandbox="allow-same-origin" className="email-iframe" title="email-body" />
-          ) : (
-            <pre className="email-plain">{bodyContent || "(no content)"}</pre>
-          )}
-        </div>
-
-        {/* Attachments */}
-        {!bodyLoading && emailBody && emailBody.attachments.length > 0 && (
-          <div className="attachments-section">
-            <div className="attachments-header">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66L9.41 17.41a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-              </svg>
-              {emailBody.attachments.length} ATTACHMENT{emailBody.attachments.length > 1 ? "S" : ""}
-            </div>
-            <div className="attachments-grid">
-              {emailBody.attachments.map(att => (
-                <div key={att.id} className="attachment-chip">
-                  <div className="attachment-icon">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#1a73e8" strokeWidth="2">
-                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                      <polyline points="14 2 14 8 20 8" />
-                    </svg>
-                  </div>
-                  <div className="attachment-info">
-                    <span className="attachment-name">{att.name}</span>
-                    <span className="attachment-size">{formatFileSize(att.size)}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Thread */}
-        {thread && thread.length > 0 && (
+        {thread && thread.length > 0 ? (
           <div className="thread-section">
-            <div className="thread-divider">
-              {thread.length} earlier message{thread.length > 1 ? "s" : ""} in this conversation
-            </div>
-            {[...thread].reverse().map(msg => {
-              const isExpanded = expandedThreadIds?.has(msg.id) ?? false;
-              const threadBody = threadBodies?.[msg.id];
-              return (
-                <div key={msg.id} className="thread-card" onClick={() => onExpandThread?.(msg.id)}>
-                  <div className="thread-card-header">
-                    <Avatar from={msg.from} size={32} />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
-                        <span className="thread-sender">{parseSender(msg.from).name}</span>
-                        <span className="email-date">{formatDate(msg.date)}</span>
-                      </div>
-                      {!isExpanded && <div className="thread-snippet">{msg.snippet}</div>}
-                    </div>
-                  </div>
-                  {isExpanded && (
-                    <div className="thread-card-body" onClick={e => e.stopPropagation()}>
-                      {threadBody === null ? (
-                        <div className="body-loading" style={{ padding: "12px 14px" }}>
-                          <div className="splash-spinner small" />
-                          <span>Loading…</span>
-                        </div>
-                      ) : threadBody ? (
-                        threadBody.html
-                          ? <iframe srcDoc={threadBody.html} sandbox="allow-same-origin" className="email-iframe" title="thread-body" />
-                          : <pre className="email-plain">{threadBody.plain || ""}</pre>
-                      ) : null}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+            {(() => {
+              if (!selected) return null;
+              const COLLAPSE_AT = 3; // show count button when more than this many messages
+              const shouldCollapse = thread.length > COLLAPSE_AT && !showAllThread;
+              const hiddenCount = thread.length - 2;
+              const msgs = shouldCollapse
+                ? [thread[0], null, thread[thread.length - 1]]
+                : thread;
+              return msgs.map((msg) => {
+                if (msg === null) {
+                  // Count pill — expands all hidden messages
+                  return (
+                    <button key="__count" className="thread-collapse-btn" onClick={() => setShowAllThread(true)}>
+                      {hiddenCount}
+                    </button>
+                  );
+                }
+                return (
+                  <GmailThreadMsg
+                    key={msg.id}
+                    msg={msg}
+                    expanded={expandedThreadIds?.has(msg.id) ?? false}
+                    body={threadBodies?.[msg.id]}
+                    onToggle={() => onExpandThread?.(msg.id)}
+                    onReply={() => {
+                      const replySubject = selected.subject.startsWith("Re:") ? selected.subject : `Re: ${selected.subject}`;
+                      onReply?.({ to: parseSender(msg.from).email, subject: replySubject, body: "", quote: buildQuotedBody(msg, threadBodies?.[msg.id]) });
+                    }}
+                  />
+                );
+              });
+            })()}
+          </div>
+        ) : (
+          <div className="body-loading">
+            <div className="splash-spinner small" />
+            <span>Loading…</span>
           </div>
         )}
       </div>
+
+      {/* Reply bar */}
+      {(() => {
+        if (!selected) return null;
+        const latestMsg = thread?.[thread.length - 1];
+        const latestTo = latestMsg?.to ?? "";
+        const replyAllRecipients = latestTo.split(",").map(s => s.trim()).filter(Boolean);
+        const showReplyAll = replyAllRecipients.length > 1;
+        const senderName = parseSender(selected.from).name;
+
+        const doReply = () => {
+          if (!latestMsg) return;
+          const subject = selected.subject.startsWith("Re:") ? selected.subject : `Re: ${selected.subject}`;
+          onReply?.({ to: parseSender(latestMsg.from).email, subject, body: "", quote: buildQuotedBody(latestMsg, threadBodies?.[latestMsg.id]) });
+        };
+        const doReplyAll = () => {
+          if (!latestMsg) return;
+          const subject = selected.subject.startsWith("Re:") ? selected.subject : `Re: ${selected.subject}`;
+          const fromEmail = parseSender(latestMsg.from).email;
+          const allTo = [fromEmail, ...replyAllRecipients].filter((e, i, a) => a.indexOf(e) === i).join(", ");
+          onReplyAll?.({ to: allTo, subject, body: "", quote: buildQuotedBody(latestMsg, threadBodies?.[latestMsg.id]) });
+        };
+        const doForward = () => {
+          if (!latestMsg) return;
+          const subject = selected.subject.startsWith("Fwd:") ? selected.subject : `Fwd: ${selected.subject}`;
+          onForward?.({ to: "", subject, body: "", quote: buildQuotedBody(latestMsg, threadBodies?.[latestMsg.id]) });
+        };
+
+        return (
+          <div className="reply-bar">
+            <div className="reply-bar-actions-row">
+              <button className="reply-action-btn" onClick={doReply}>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <polyline points="9 17 4 12 9 7" /><path d="M20 18v-2a4 4 0 0 0-4-4H4" />
+                </svg>
+                Reply
+              </button>
+              {showReplyAll && (
+                <button className="reply-action-btn" onClick={doReplyAll}>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <polyline points="7 17 2 12 7 7" /><polyline points="13 17 8 12 13 7" />
+                    <path d="M22 18v-2a4 4 0 0 0-4-4H8" />
+                  </svg>
+                  Reply to All
+                </button>
+              )}
+              <button className="reply-action-btn" onClick={doForward}>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <polyline points="15 17 20 12 15 7" /><path d="M4 18v-2a4 4 0 0 1 4-4h12" />
+                </svg>
+                Forward
+              </button>
+            </div>
+            {showReplyAll && (
+              <p className="reply-bar-recipients">
+                To: {replyAllRecipients.slice(0, 3).join(", ")}
+                {replyAllRecipients.length > 3 && ` +${replyAllRecipients.length - 3} more`}
+              </p>
+            )}
+            {!showReplyAll && (
+              <p className="reply-bar-prompt-small">Replying to {senderName}</p>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }
@@ -297,11 +467,12 @@ function GmailTab() {
   const [emails, setEmails] = useState<EmailHeader[]>([]);
   const [emailsLoading, setEmailsLoading] = useState(false);
   const [selected, setSelected] = useState<EmailHeader | null>(null);
-  const [emailBody, setEmailBody] = useState<EmailBody | null>(null);
-  const [bodyLoading, setBodyLoading] = useState(false);
-  const [viewMode, setViewMode] = useState<"formatted" | "plain">("formatted");
+  const [thread, setThread] = useState<ThreadItem[]>([]);
+  const [threadBodies, setThreadBodies] = useState<Record<string, EmailBody | null>>({});
+  const [expandedThreadIds, setExpandedThreadIds] = useState<Set<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
   const [showCompose, setShowCompose] = useState(false);
+  const [composeInitial, setComposeInitial] = useState<ComposeInitial | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
   // On mount: try to restore an existing gws session.
@@ -338,8 +509,10 @@ function GmailTab() {
     });
 
     try {
-      // authenticate() installs gws + gcloud if needed, runs `gws auth setup`
-      // (browser opens for Google sign-in), verifies access, and returns the inbox.
+      // authenticate() installs gws + gcloud, opens the browser for Google
+      // sign-in (no email required — user picks their account), creates a
+      // dedicated GCP project + OAuth credentials via `gws auth setup`, and
+      // returns the inbox.
       const inboxEmails = await invoke<EmailHeader[]>("authenticate");
 
       const verifiedEmail = await invoke<string | null>("get_current_account");
@@ -364,7 +537,7 @@ function GmailTab() {
     try {
       await invoke("switch_account", { email });
       setCurrentAccount(email);
-      setSelected(null); setEmailBody(null); setEmails([]);
+      setSelected(null); setThread([]); setThreadBodies({}); setExpandedThreadIds(new Set()); setEmails([]);
     } catch (e) { setError(String(e)); }
   }
 
@@ -376,14 +549,14 @@ function GmailTab() {
       if (currentAccount === email) {
         const next = remaining[0] ?? null;
         setCurrentAccount(next);
-        setEmails([]); setSelected(null); setEmailBody(null);
+        setEmails([]); setSelected(null); setThread([]); setThreadBodies({}); setExpandedThreadIds(new Set());
         if (next) await invoke("switch_account", { email: next });
       }
     } catch (e) { setError(String(e)); }
   }
 
   async function loadEmails(f: "inbox" | "sent") {
-    setEmailsLoading(true); setError(null); setSelected(null); setEmailBody(null);
+    setEmailsLoading(true); setError(null); setSelected(null); setThread([]); setThreadBodies({}); setExpandedThreadIds(new Set());
     try {
       const cmd = f === "sent" ? "fetch_gmail_sent_emails" : "fetch_emails";
       const result = await invoke<EmailHeader[]>(cmd);
@@ -393,12 +566,14 @@ function GmailTab() {
   }
 
   async function openEmail(email: EmailHeader) {
-    setSelected(email); setEmailBody(null); setBodyLoading(true); setViewMode("formatted");
+    setSelected(email);
+    setThread([{ id: email.id, from: email.from, date: email.date, subject: email.subject, snippet: email.snippet, is_read: email.is_read }]);
+    setThreadBodies({ [email.id]: null });
+    setExpandedThreadIds(new Set([email.id]));
     try {
       const result = await invoke<EmailBody>("fetch_email_body", { messageId: email.id });
-      setEmailBody(result);
+      setThreadBodies({ [email.id]: result });
     } catch (e) { setError(String(e)); }
-    finally { setBodyLoading(false); }
     if (!email.is_read) {
       invoke("mark_gmail_email_read", { messageId: email.id, isRead: true })
         .then(() => {
@@ -408,14 +583,22 @@ function GmailTab() {
     }
   }
 
-  async function handleToggleReadGmail() {
+  function handleExpandThreadGmail(messageId: string) {
+    setExpandedThreadIds(prev => {
+      const next = new Set(prev);
+      if (next.has(messageId)) { next.delete(messageId); return next; }
+      next.add(messageId);
+      return next;
+    });
+  }
+
+  function handleToggleReadGmail() {
     if (!selected) return;
     const newIsRead = !selected.is_read;
-    try {
-      await invoke("mark_gmail_email_read", { messageId: selected.id, isRead: newIsRead });
-      setEmails(prev => prev.map(e => e.id === selected.id ? { ...e, is_read: newIsRead } : e));
-      setSelected(prev => prev ? { ...prev, is_read: newIsRead } : prev);
-    } catch (e) { setError(String(e)); }
+    // Optimistic update — fire and forget, no rollback (matches graphPatch silent-fail pattern)
+    setEmails(prev => prev.map(e => e.id === selected.id ? { ...e, is_read: newIsRead } : e));
+    setSelected(prev => prev ? { ...prev, is_read: newIsRead } : prev);
+    invoke("mark_gmail_email_read", { messageId: selected.id, isRead: newIsRead }).catch(() => {});
   }
 
   if (authLoading) {
@@ -435,7 +618,9 @@ function GmailTab() {
             </svg>
           </div>
           <h1 className="signin-title">Sign in to Gmail</h1>
-          <p className="signin-subtitle">Your browser will open for secure Google sign-in</p>
+          <p className="signin-subtitle">
+            Click below to sign in with Google — a dedicated Cloud app will be created automatically for your account
+          </p>
 
           {error && (
             <div className="signin-error">
@@ -460,7 +645,7 @@ function GmailTab() {
                 <path fill="#4285F4" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7-5.4c-2.1 1.4-4.8 2.2-8.9 2.2-6.2 0-11.5-3.6-13.4-9.4l-7.9 6.1C6.6 42.6 14.6 48 24 48z" />
               </svg>
             )}
-            {signingIn ? (signInStatus ?? "Working…") : "Sign in with Google"}
+            {signingIn ? (signInStatus ?? "Working…") : "Set up & Sign in"}
           </button>
 
           {/* Live status — updates in real time from Rust auth-status events */}
@@ -565,19 +750,29 @@ function GmailTab() {
         <main className="reading-pane">
           <ReadingPane
             selected={selected}
-            emailBody={emailBody}
-            bodyLoading={bodyLoading}
-            viewMode={viewMode}
-            setViewMode={setViewMode}
-            onClose={() => { setSelected(null); setEmailBody(null); }}
+            onClose={() => { setSelected(null); setThread([]); setThreadBodies({}); setExpandedThreadIds(new Set()); }}
+            thread={thread}
+            threadBodies={threadBodies}
+            expandedThreadIds={expandedThreadIds}
+            onExpandThread={handleExpandThreadGmail}
             isRead={selected?.is_read}
             onToggleRead={handleToggleReadGmail}
+            onReply={d => { setComposeInitial(d); setShowCompose(true); }}
+            onReplyAll={d => { setComposeInitial(d); setShowCompose(true); }}
+            onForward={d => { setComposeInitial(d); setShowCompose(true); }}
           />
         </main>
       </div>
 
       {showCompose && (
-        <ComposeModal provider="gmail" onClose={() => setShowCompose(false)} />
+        <ComposeModal
+          provider="gmail"
+          defaultTo={composeInitial?.to ?? ""}
+          defaultSubject={composeInitial?.subject ?? ""}
+          defaultBody={composeInitial?.body ?? ""}
+          defaultQuote={composeInitial?.quote ?? ""}
+          onClose={() => { setShowCompose(false); setComposeInitial(null); }}
+        />
       )}
     </div>
   );
@@ -590,11 +785,9 @@ function OutlookTab() {
   const [emails, setEmails] = useState<OutlookEmail[]>([]);
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<OutlookEmail | null>(null);
-  const [emailBody, setEmailBody] = useState<EmailBody | null>(null);
-  const [bodyLoading, setBodyLoading] = useState(false);
-  const [viewMode, setViewMode] = useState<"formatted" | "plain">("formatted");
   const [error, setError] = useState<string | null>(null);
   const [showCompose, setShowCompose] = useState(false);
+  const [composeInitial, setComposeInitial] = useState<ComposeInitial | null>(null);
   const [thread, setThread] = useState<OutlookEmail[]>([]);
   const [threadBodies, setThreadBodies] = useState<Record<string, EmailBody | null>>({});
   const [expandedThreadIds, setExpandedThreadIds] = useState<Set<string>>(new Set());
@@ -611,7 +804,7 @@ function OutlookTab() {
   }, [folder, mailbox]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function loadEmails(f: "inbox" | "sent", mb: string) {
-    setLoading(true); setError(null); setSelected(null); setEmailBody(null);
+    setLoading(true); setError(null); setSelected(null);
     setThread([]); setThreadBodies({}); setExpandedThreadIds(new Set());
     try {
       const cmd = f === "sent" ? "fetch_outlook_sent_emails" : "fetch_outlook_emails";
@@ -655,13 +848,15 @@ function OutlookTab() {
   }
 
   async function openEmail(email: OutlookEmail) {
-    setSelected(email); setEmailBody(null); setBodyLoading(true); setViewMode("formatted");
-    setThread([]); setThreadBodies({}); setExpandedThreadIds(new Set());
+    setSelected(email);
+    setThread([email]);
+    setThreadBodies({ [email.id]: null });
+    setExpandedThreadIds(new Set([email.id]));
+
     try {
       const result = await invoke<EmailBody>("fetch_outlook_email_body", { messageId: email.id, mailbox });
-      setEmailBody(result);
+      setThreadBodies(prev => ({ ...prev, [email.id]: result }));
     } catch (e) { setError(String(e)); }
-    finally { setBodyLoading(false); }
 
     if (!email.is_read) {
       invoke("mark_outlook_email_read", { messageId: email.id, isRead: true, mailbox })
@@ -678,19 +873,29 @@ function OutlookTab() {
           conversationId: email.conversation_id,
           mailbox,
         });
-        setThread(msgs.filter(m => m.id !== email.id));
-      } catch { /* thread is non-critical */ }
+        // Sort oldest → newest (oldest at top, newest at bottom — auto-expanded)
+        const sorted = [...msgs].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+        setThread(sorted);
+        const newestId = sorted[sorted.length - 1]?.id ?? email.id;
+        setExpandedThreadIds(new Set([newestId]));
+        // If the newest message body wasn't already loaded, fetch it
+        if (newestId !== email.id) {
+          setThreadBodies(prev => ({ ...prev, [newestId]: null }));
+          invoke<EmailBody>("fetch_outlook_email_body", { messageId: newestId, mailbox })
+            .then(body => setThreadBodies(prev => ({ ...prev, [newestId]: body })))
+            .catch(() => {});
+        }
+      } catch (e) { setError(String(e)); }
     }
   }
 
-  async function handleToggleRead() {
+  function handleToggleRead() {
     if (!selected) return;
     const newIsRead = !selected.is_read;
-    try {
-      await invoke("mark_outlook_email_read", { messageId: selected.id, isRead: newIsRead, mailbox });
-      setEmails(prev => prev.map(e => e.id === selected.id ? { ...e, is_read: newIsRead } : e));
-      setSelected(prev => prev ? { ...prev, is_read: newIsRead } : prev);
-    } catch (e) { setError(String(e)); }
+    // Optimistic update — fire and forget, no rollback (matches graphPatch silent-fail pattern)
+    setEmails(prev => prev.map(e => e.id === selected.id ? { ...e, is_read: newIsRead } : e));
+    setSelected(prev => prev ? { ...prev, is_read: newIsRead } : prev);
+    invoke("mark_outlook_email_read", { messageId: selected.id, isRead: newIsRead, mailbox }).catch(() => {});
   }
 
   async function handleExpandThread(messageId: string) {
@@ -865,23 +1070,29 @@ function OutlookTab() {
         <main className="reading-pane">
           <ReadingPane
             selected={selected}
-            emailBody={emailBody}
-            bodyLoading={bodyLoading}
-            viewMode={viewMode}
-            setViewMode={setViewMode}
-            onClose={() => { setSelected(null); setEmailBody(null); setThread([]); setThreadBodies({}); setExpandedThreadIds(new Set()); }}
+            onClose={() => { setSelected(null); setThread([]); setThreadBodies({}); setExpandedThreadIds(new Set()); }}
             thread={thread}
             threadBodies={threadBodies}
             expandedThreadIds={expandedThreadIds}
             onExpandThread={handleExpandThread}
             isRead={selected?.is_read}
             onToggleRead={handleToggleRead}
+            onReply={d => { setComposeInitial(d); setShowCompose(true); }}
+            onReplyAll={d => { setComposeInitial(d); setShowCompose(true); }}
+            onForward={d => { setComposeInitial(d); setShowCompose(true); }}
           />
         </main>
       </div>
 
       {showCompose && (
-        <ComposeModal onClose={() => setShowCompose(false)} />
+        <ComposeModal
+          mailbox={mailbox}
+          defaultTo={composeInitial?.to ?? ""}
+          defaultSubject={composeInitial?.subject ?? ""}
+          defaultBody={composeInitial?.body ?? ""}
+          defaultQuote={composeInitial?.quote ?? ""}
+          onClose={() => { setShowCompose(false); setComposeInitial(null); }}
+        />
       )}
     </div>
   );

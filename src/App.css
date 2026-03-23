@@ -60,6 +60,15 @@
   padding: 10px 14px; border-radius: 8px; width: 100%; margin-bottom: 16px;
 }
 .icon-close { background: none; border: none; color: #c5221f; cursor: pointer; font-size: 14px; padding: 0; }
+.signin-input {
+  width: 100%; padding: 11px 14px;
+  border: 1.5px solid #dadce0; border-radius: 8px;
+  font-size: 14px; font-family: inherit; color: var(--text-main);
+  background: #fff; outline: none; margin-bottom: 14px; box-sizing: border-box;
+  transition: border-color 0.15s;
+}
+.signin-input:focus { border-color: var(--blue); }
+.signin-input:disabled { background: #f5f5f5; color: var(--text-faint); }
 .signin-btn {
   display: flex; align-items: center; justify-content: center; gap: 10px;
   width: 100%; padding: 12px 20px;
@@ -103,7 +112,7 @@ button {
   font-size: 13px; font-family: inherit; cursor: pointer;
   transition: background 0.1s; white-space: nowrap;
 }
-button:hover:not(:disabled) { background: var(--bg-hover); }
+button:hover:not(:disabled) { background: inherit; }
 button:disabled { opacity: 0.55; cursor: default; }
 .btn-outline { border-color: #dadce0; }
 .btn-signout { color: var(--red); border-color: #fad2cf; }
@@ -117,7 +126,7 @@ button:disabled { opacity: 0.55; cursor: default; }
   border: 1px solid transparent; background: transparent; color: var(--text-sub);
   transition: background 0.1s;
 }
-.tab-btn:hover { background: var(--bg-hover); }
+.tab-btn:hover { background: transparent; }
 .tab-btn.active {
   background: var(--bg-active); color: var(--blue);
   border-color: #c5d9f7;
@@ -164,7 +173,7 @@ button:disabled { opacity: 0.55; cursor: default; }
   border-bottom: 1px solid #f1f3f4; cursor: pointer;
   transition: background 0.1s;
 }
-.email-item:hover { background: var(--bg-hover); }
+.email-item:hover { background: transparent; }
 .email-item.active {
   background: var(--bg-active);
   border-left: 3px solid var(--blue); padding-left: 13px;
@@ -190,7 +199,7 @@ button:disabled { opacity: 0.55; cursor: default; }
 
 /* ─── Unread indicator ───────────────────────────────────────────────────── */
 .email-item.unread { background: #f0f4ff; }
-.email-item.unread:hover { background: #e8eeff; }
+.email-item.unread:hover { background: #f0f4ff; }
 .email-sender.bold, .email-subject.bold { font-weight: 700; color: var(--text-main); }
 .unread-dot {
   width: 8px; height: 8px; border-radius: 50%;
@@ -214,10 +223,10 @@ button:disabled { opacity: 0.55; cursor: default; }
 }
 .reading-content {
   flex: 1; display: flex; flex-direction: column;
-  overflow: hidden; padding: 20px 28px 0;
+  overflow: hidden; padding: 20px 0 0;
 }
 .reading-toolbar {
-  margin-bottom: 16px;
+  margin-bottom: 16px; padding: 0 28px;
   display: flex; align-items: center; justify-content: space-between;
 }
 .toolbar-left { display: flex; align-items: center; gap: 2px; }
@@ -229,11 +238,11 @@ button:disabled { opacity: 0.55; cursor: default; }
   background: transparent !important; color: #5f6368;
   cursor: pointer; transition: background 0.1s, color 0.1s;
 }
-.toolbar-icon-btn:hover { background: #f1f3f4 !important; color: #5f6368 !important; }
+.toolbar-icon-btn:hover { background: transparent !important; color: #5f6368 !important; }
 
 .reading-subject {
   font-size: 22px; font-weight: 400; color: var(--text-main);
-  line-height: 1.3; margin-bottom: 16px;
+  line-height: 1.3; margin-bottom: 16px; padding: 0 28px;
 }
 
 /* Sender card */
@@ -254,7 +263,7 @@ button:disabled { opacity: 0.55; cursor: default; }
   padding: 5px 14px; border-radius: 20px; font-size: 13px;
   border: 1px solid transparent; color: var(--text-sub); background: transparent;
 }
-.format-tab:hover { background: var(--bg-hover); }
+.format-tab:hover { background: transparent; }
 .format-tab.active { background: #e8f0fe; color: var(--blue); border-color: #c5d9f7; }
 
 /* Reading body */
@@ -277,7 +286,7 @@ button:disabled { opacity: 0.55; cursor: default; }
   border-color: #e0e0e0 !important;
 }
 .email-item { border-color: #f1f3f4 !important; }
-.email-item:hover { background: #f1f3f4 !important; }
+.email-item:hover { background: transparent !important; }
 .email-item.active { background: #e8f0fe !important; border-left-color: #1a73e8 !important; }
 .email-sender { color: #202124 !important; }
 .email-subject { color: #202124 !important; }
@@ -294,9 +303,16 @@ button:disabled { opacity: 0.55; cursor: default; }
 .reading-empty { background: #ffffff !important; color: #80868b !important; }
 .body-loading { color: #5f6368 !important; }
 .back-btn { background: #ffffff !important; color: #5f6368 !important; border-color: #dadce0 !important; }
-.back-btn:hover { background: #f1f3f4 !important; }
+.back-btn:hover { background: transparent !important; }
 .format-tab { color: #5f6368 !important; }
 .format-tab.active { background: #e8f0fe !important; color: #1a73e8 !important; border-color: #c5d9f7 !important; }
+.thread-card { background: #ffffff !important; border-color: #e0e0e0 !important; }
+.thread-card-header { background: #ffffff !important; }
+.thread-card-body { background: #ffffff !important; border-color: #e0e0e0 !important; }
+.thread-sender { color: #202124 !important; }
+.thread-sender-email { color: #5f6368 !important; }
+.thread-snippet { color: #5f6368 !important; }
+.thread-to { color: #80868b !important; }
 
 /* ─── Compose button in list header ─────────────────────────────────────── */
 .btn-compose {
@@ -311,7 +327,7 @@ button:disabled { opacity: 0.55; cursor: default; }
   padding: 4px 10px; border-radius: 14px; font-size: 12px; font-weight: 500;
   border: 1px solid #dadce0; color: var(--text-sub); background: transparent;
 }
-.btn-folder:hover { background: var(--bg-hover); }
+.btn-folder:hover { background: transparent; }
 .btn-folder.active { background: var(--bg-active); color: var(--blue); border-color: #c5d9f7; }
 
 /* ─── Compose modal ──────────────────────────────────────────────────────── */
@@ -321,11 +337,21 @@ button:disabled { opacity: 0.55; cursor: default; }
 .compose-modal {
   position: fixed; bottom: 0; right: 24px; z-index: 50;
   display: flex; flex-direction: column;
-  background: #fff; border-radius: 12px 12px 0 0;
+  background: #ffffff !important; border-radius: 12px 12px 0 0;
   box-shadow: 0 8px 40px rgba(0,0,0,0.22), 0 1px 4px rgba(0,0,0,0.1);
   border: 1px solid #dadce0; border-bottom: none;
   overflow: hidden;
+  color-scheme: light;
 }
+.compose-modal input,
+.compose-modal .compose-body {
+  background: #ffffff !important;
+  color: #202124 !important;
+  -webkit-text-fill-color: #202124 !important;
+}
+.compose-fields { background: #ffffff !important; }
+.compose-field-row { background: #ffffff !important; }
+.compose-footer { background: #ffffff !important; }
 .compose-titlebar {
   display: flex; align-items: center; justify-content: space-between;
   padding: 10px 14px; background: #0078D4; flex-shrink: 0;
@@ -368,6 +394,7 @@ button:disabled { opacity: 0.55; cursor: default; }
 
 .compose-body-wrap {
   flex: 1; overflow-y: auto; position: relative; min-height: 0;
+  background: #ffffff;
 }
 .compose-placeholder {
   position: absolute; top: 12px; left: 16px;
@@ -375,8 +402,28 @@ button:disabled { opacity: 0.55; cursor: default; }
 }
 .compose-body {
   min-height: 100%; padding: 12px 16px;
-  font-size: 13px; color: #202124; outline: none; line-height: 1.6;
+  font-size: 13px; color: #202124 !important; outline: none; line-height: 1.6;
   font-family: Calibri, Arial, sans-serif;
+  background: #ffffff !important;
+  -webkit-text-fill-color: #202124;
+}
+
+.compose-quote-section {
+  padding: 0 16px 8px; flex-shrink: 0;
+}
+.compose-quote-toggle {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 2px 10px; border-radius: 20px; border: 1px solid #dadce0;
+  background: #f1f3f4; color: #5f6368;
+  font-size: 15px; font-weight: 700; letter-spacing: 1px;
+  cursor: pointer; line-height: 1; height: 22px;
+}
+.compose-quote-toggle:hover { background: #f1f3f4; box-shadow: none; }
+.compose-quote-body {
+  margin-top: 8px; padding: 10px 12px;
+  border-left: 2px solid #dadce0; color: #5f6368;
+  font-size: 13px; line-height: 1.6;
+  overflow-x: auto;
 }
 
 .compose-error {
@@ -394,7 +441,7 @@ button:disabled { opacity: 0.55; cursor: default; }
   background: transparent; color: #5f6368; border-radius: 4px;
   cursor: pointer; transition: background 0.1s, color 0.1s;
 }
-.compose-fmt-btn:hover { background: #f1f3f4; color: #202124; }
+.compose-fmt-btn:hover { background: transparent; color: #202124; }
 .compose-divider { width: 1px; height: 16px; background: #dadce0; margin: 0 4px; }
 
 .compose-send-row {
@@ -418,7 +465,7 @@ button:disabled { opacity: 0.55; cursor: default; }
   display: flex; align-items: center; padding: 4px; border: none;
   background: transparent; color: #9aa0a6; border-radius: 4px; cursor: pointer;
 }
-.compose-discard-btn:hover { background: #f1f3f4; color: #5f6368; }
+.compose-discard-btn:hover { background: transparent; color: #5f6368; }
 
 /* ─── Dark mode ──────────────────────────────────────────────────────────── */
 @media (prefers-color-scheme: dark) {
@@ -432,6 +479,9 @@ button:disabled { opacity: 0.55; cursor: default; }
   .signin-screen { background: linear-gradient(145deg, #111214 0%, #1a1f36 100%); }
   .signin-card { background: #1f2124; box-shadow: 0 1px 3px rgba(0,0,0,0.5), 0 8px 40px rgba(0,0,0,0.4); }
   .signin-title { color: #e8eaed; }
+  .signin-input { background: #2d2e30; border-color: #5f6368; color: #e8eaed; }
+  .signin-input:focus { border-color: #8ab4f8; }
+  .signin-input:disabled { background: #1f2124; }
   .badge-signed { background: #1e3a29; color: #81c995; }
   .email-item { border-color: #2d2e30; }
   .email-item.active { background: #1e2d4a; border-left-color: #8ab4f8; }
@@ -444,13 +494,17 @@ button:disabled { opacity: 0.55; cursor: default; }
 /* ─── Reading scroll wrapper ─────────────────────────────────────────────── */
 .reading-scroll {
   flex: 1; overflow-y: auto; display: flex; flex-direction: column;
-  min-height: 0; padding-bottom: 32px;
+  min-height: 0; padding-bottom: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: #bdc1c6 transparent;
 }
+.reading-scroll::-webkit-scrollbar { width: 6px; }
+.reading-scroll::-webkit-scrollbar-track { background: transparent; }
+.reading-scroll::-webkit-scrollbar-thumb {
+  background: #bdc1c6; border-radius: 3px;
+}
+.reading-scroll::-webkit-scrollbar-thumb:hover { background: #9aa0a6; }
 .reading-scroll .reading-body { display: flex; flex-direction: column; }
-.reading-scroll .email-iframe {
-  width: 100%; height: calc(100vh - 340px); min-height: 300px;
-  border: none; border-radius: 4px; flex-shrink: 0;
-}
 .reading-scroll .email-plain {
   white-space: pre-wrap; word-break: break-word;
   font-family: inherit; font-size: 14px; line-height: 1.8;
@@ -477,7 +531,7 @@ button:disabled { opacity: 0.55; cursor: default; }
   min-width: 160px; max-width: 220px;
   transition: background 0.1s;
 }
-.attachment-chip:hover { background: var(--bg-hover); }
+.attachment-chip:hover { background: transparent; }
 .attachment-icon {
   width: 28px; height: 28px; border-radius: 4px;
   background: #e8f0fe; display: flex; align-items: center; justify-content: center;
@@ -493,7 +547,9 @@ button:disabled { opacity: 0.55; cursor: default; }
 
 /* ─── Thread section ─────────────────────────────────────────────────────── */
 .thread-section {
-  margin-top: 20px; flex-shrink: 0;
+  flex-shrink: 0;
+  background: #ffffff;
+  margin-bottom: 16px;
 }
 .thread-divider {
   display: flex; align-items: center; gap: 10px;
@@ -507,7 +563,7 @@ button:disabled { opacity: 0.55; cursor: default; }
   margin-bottom: 6px; overflow: hidden; cursor: pointer;
   transition: box-shadow 0.15s;
 }
-.thread-card:hover { box-shadow: 0 1px 6px rgba(0,0,0,0.08); }
+.thread-card:hover { box-shadow: none; }
 .thread-card-header {
   display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px;
   background: var(--bg);
@@ -519,8 +575,105 @@ button:disabled { opacity: 0.55; cursor: default; }
   margin-top: 2px;
 }
 .thread-card-body { border-top: 1px solid var(--border); }
-.thread-card-body .email-iframe { height: 300px; min-height: 200px; }
+.thread-card-body .email-iframe { height: calc(100vh - 240px); min-height: 300px; }
 .thread-card-body .email-plain { padding: 12px 14px; font-size: 13px; }
+
+/* ─── Thread message rows / cards (GmailThreadMsg) ──────────────────────── */
+/* Collapsed row */
+.tmsg-row {
+  display: flex; align-items: center; gap: 12px;
+  padding: 10px 28px; cursor: pointer;
+  border-bottom: 1px solid #f1f3f4;
+  background: #ffffff; transition: background 0.1s;
+}
+.tmsg-row:hover { background: #ffffff; }
+.tmsg-row:last-child { border-bottom: none; }
+.tmsg-sender {
+  font-size: 13px; width: 160px; flex-shrink: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: 500; color: #5f6368;
+}
+.tmsg-sender--unread { font-weight: 700; color: #202124; }
+.tmsg-snippet {
+  font-size: 13px; color: #9aa0a6;
+  flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tmsg-date { font-size: 12px; color: #9aa0a6; flex-shrink: 0; margin-left: 8px; }
+.tmsg-unread-dot { width: 7px; height: 7px; border-radius: 50%; background: #1a73e8; flex-shrink: 0; }
+.tmsg-chevron { color: #bdc1c6; flex-shrink: 0; }
+
+/* Expanded card */
+.tmsg-card { border-bottom: 1px solid #f1f3f4; }
+.tmsg-card:last-child { border-bottom: none; }
+.tmsg-card-header {
+  display: flex; align-items: flex-start; gap: 12px;
+  padding: 16px 28px 12px; cursor: pointer;
+  background: #ffffff; transition: background 0.1s;
+}
+.tmsg-card-header:hover { background: #ffffff; }
+.tmsg-card-meta { flex: 1; min-width: 0; }
+.tmsg-card-meta-top { display: flex; align-items: center; flex-wrap: wrap; gap: 0 8px; }
+.tmsg-card-name { font-weight: 600; font-size: 14px; color: #202124; }
+.tmsg-card-email { font-size: 12px; color: #5f6368; }
+.tmsg-card-date { margin-left: auto; font-size: 12px; color: #80868b; flex-shrink: 0; }
+.tmsg-card-to { font-size: 12px; color: #9aa0a6; margin-top: 3px; }
+.tmsg-card-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; margin-left: 8px; }
+.tmsg-card-body { padding: 0 28px 20px 28px; background: #ffffff; }
+.tmsg-format-tabs { display: flex; gap: 4px; margin-bottom: 12px; }
+.tmsg-iframe {
+  width: 100%; display: block;
+  border: none;
+  background: #ffffff; min-height: 80px;
+  /* Height is set dynamically on load to fit content — no inner scrollbar */
+}
+
+/* ─── Thread collapse count pill ────────────────────────────────────────── */
+.thread-collapse-btn {
+  display: flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; border-radius: 50%;
+  border: 1px solid #dadce0; background: #f1f3f4;
+  font-size: 13px; font-weight: 500; color: #444746;
+  cursor: pointer; margin: 4px 28px;
+  transition: background 0.1s, box-shadow 0.1s;
+}
+.thread-collapse-btn:hover { background: #f1f3f4; box-shadow: none; }
+
+/* ─── Thread count badge ─────────────────────────────────────────────────── */
+.thread-count-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  background: #e8eaed; color: #5f6368;
+  font-size: 12px; font-weight: 500; border-radius: 10px;
+  padding: 1px 8px; margin-left: 10px; vertical-align: middle;
+}
+
+/* ─── Thread header sender detail ───────────────────────────────────────── */
+.thread-sender-row { display: flex; align-items: baseline; gap: 5px; flex-wrap: wrap; }
+.thread-sender-email { font-size: 12px; color: var(--text-sub); font-weight: 400; }
+.thread-to { font-size: 12px; color: var(--text-faint); margin-top: 3px; }
+
+/* ─── Reply / Forward bar ────────────────────────────────────────────────── */
+.reply-bar {
+  flex-shrink: 0; padding: 10px 28px 16px;
+  background: #ffffff; border-top: 1px solid #e0e0e0;
+}
+.reply-bar-actions-row {
+  display: flex; gap: 8px; align-items: center;
+}
+.reply-bar-recipients {
+  font-size: 12px; color: #80868b; margin: 6px 0 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.reply-bar-prompt-small {
+  font-size: 12px; color: #80868b; margin: 6px 0 0;
+}
+.reply-action-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 7px 18px; border: 1px solid #dadce0; border-radius: 20px;
+  background: #ffffff; font-size: 13px; font-weight: 500;
+  color: #444746; cursor: pointer; transition: background 0.12s, box-shadow 0.12s;
+  white-space: nowrap;
+}
+.reply-action-btn:hover { background: #ffffff !important; box-shadow: none; }
 
 /* ─── Change Email Dialog ─────────────────────────────────────────────────── */
 .dialog-overlay {
@@ -557,7 +710,7 @@ button:disabled { opacity: 0.55; cursor: default; }
   border-radius: 6px; cursor: pointer; white-space: nowrap;
   transition: background 0.15s;
 }
-.btn-change-email:hover { background: #bbdefb; }
+.btn-change-email:hover { background: #e3f2fd; }
 
 /* ─── Mailbox text truncation ─────────────────────────────────────────────── */
 .mailbox-text {
@@ -590,7 +743,7 @@ button:disabled { opacity: 0.55; cursor: default; }
   padding: 5px 8px; border-radius: 8px; cursor: pointer;
   transition: background 0.15s;
 }
-.account-item:hover { background: var(--bg-hover); }
+.account-item:hover { background: transparent; }
 .account-item.active { background: var(--bg-active); }
 .account-email {
   flex: 1; font-size: 12px; color: var(--text-main);
@@ -602,12 +755,12 @@ button:disabled { opacity: 0.55; cursor: default; }
   font-size: 11px; color: var(--text-faint); padding: 2px 4px;
   border-radius: 4px; line-height: 1;
 }
-.account-signout:hover { background: #fce8e6; color: var(--red); }
+.account-signout:hover { background: transparent; color: var(--red); }
 .btn-add-account {
   display: flex; align-items: center; gap: 6px;
   padding: 5px 8px; border-radius: 8px; border: 1.5px dashed #dadce0;
   background: none; cursor: pointer; font-size: 12px;
   color: var(--blue); font-weight: 500; transition: background 0.15s;
 }
-.btn-add-account:hover { background: var(--bg-hover); }
+.btn-add-account:hover { background: transparent; }
 .btn-add-account:disabled { opacity: 0.6; cursor: not-allowed; }
