@@ -82,6 +82,30 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function downloadBlob(base64: string, name: string, contentType: string) {
+  try {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const blob = new Blob([bytes], { type: contentType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  } catch {
+    // fallback: data URI
+    const a = document.createElement("a");
+    a.href = `data:${contentType};base64,${base64}`;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
+}
+
 function extractBodyContent(html: string): string {
   // If a full HTML document, pull out only the <body> inner content
   const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
@@ -120,14 +144,16 @@ type ThreadItem = { id: string; from: string; to?: string; date: string; subject
 // ── Thread message row/card ───────────────────────────────────────────────────
 
 function GmailThreadMsg({
-  msg, expanded, body, onToggle, onReply,
+  msg, expanded, body, onToggle, onReply, onDownloadAttachment,
 }: {
   msg: ThreadItem;
   expanded: boolean;
   body: EmailBody | null | undefined;
   onToggle: () => void;
   onReply?: () => void;
+  onDownloadAttachment?: (attId: string, name: string, contentType: string) => Promise<void>;
 }) {
+  const [downloadingIds, setDownloadingIds] = useState<Set<string>>(new Set());
   const { name: fromName, email: fromEmail } = parseSender(msg.from);
   const isUnread = msg.is_read === false;
 
@@ -218,20 +244,47 @@ function GmailThreadMsg({
                   {body.attachments.length} ATTACHMENT{body.attachments.length > 1 ? "S" : ""}
                 </div>
                 <div className="attachments-grid">
-                  {body.attachments.map(att => (
-                    <div key={att.id} className="attachment-chip">
-                      <div className="attachment-icon">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#1a73e8" strokeWidth="2">
-                          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                          <polyline points="14 2 14 8 20 8" />
-                        </svg>
+                  {body.attachments.map(att => {
+                    const isDownloading = downloadingIds.has(att.id);
+                    return (
+                      <div
+                        key={att.id}
+                        className={`attachment-chip${onDownloadAttachment ? " attachment-chip--clickable" : ""}`}
+                        onClick={async () => {
+                          if (!onDownloadAttachment || isDownloading) return;
+                          setDownloadingIds(prev => new Set(prev).add(att.id));
+                          try {
+                            await onDownloadAttachment(att.id, att.name, att.content_type);
+                          } finally {
+                            setDownloadingIds(prev => { const s = new Set(prev); s.delete(att.id); return s; });
+                          }
+                        }}
+                        title={onDownloadAttachment ? `Download ${att.name}` : att.name}
+                      >
+                        <div className="attachment-icon">
+                          {isDownloading ? (
+                            <div className="splash-spinner small" style={{ width: 14, height: 14, borderWidth: 2 }} />
+                          ) : (
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#1a73e8" strokeWidth="2">
+                              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                              <polyline points="14 2 14 8 20 8" />
+                            </svg>
+                          )}
+                        </div>
+                        <div className="attachment-info">
+                          <span className="attachment-name">{att.name}</span>
+                          <span className="attachment-size">{formatFileSize(att.size)}</span>
+                        </div>
+                        {onDownloadAttachment && !isDownloading && (
+                          <svg className="attachment-download-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                            <polyline points="7 10 12 15 17 10" />
+                            <line x1="12" y1="15" x2="12" y2="3" />
+                          </svg>
+                        )}
                       </div>
-                      <div className="attachment-info">
-                        <span className="attachment-name">{att.name}</span>
-                        <span className="attachment-size">{formatFileSize(att.size)}</span>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -258,6 +311,7 @@ function ReadingPane({
   onReply,
   onReplyAll,
   onForward,
+  onDownloadAttachment,
 }: {
   selected: { subject: string; from: string; date: string } | null;
   onClose: () => void;
@@ -270,6 +324,7 @@ function ReadingPane({
   onReply?: (d: ComposeInitial) => void;
   onReplyAll?: (d: ComposeInitial) => void;
   onForward?: (d: ComposeInitial) => void;
+  onDownloadAttachment?: (messageId: string, attId: string, name: string, contentType: string) => Promise<void>;
 }) {
   const [showAllThread, setShowAllThread] = useState(false);
   useEffect(() => { setShowAllThread(false); }, [thread]);
@@ -374,6 +429,9 @@ function ReadingPane({
                       const replySubject = selected.subject.startsWith("Re:") ? selected.subject : `Re: ${selected.subject}`;
                       onReply?.({ to: parseSender(msg.from).email, subject: replySubject, body: "", quote: buildQuotedBody(msg, threadBodies?.[msg.id]) });
                     }}
+                    onDownloadAttachment={onDownloadAttachment
+                      ? (attId, name, ct) => onDownloadAttachment(msg.id, attId, name, ct)
+                      : undefined}
                   />
                 );
               });
@@ -566,20 +624,20 @@ function GmailTab() {
   }
 
   async function openEmail(email: EmailHeader) {
-    setSelected(email);
-    setThread([{ id: email.id, from: email.from, date: email.date, subject: email.subject, snippet: email.snippet, is_read: email.is_read }]);
+    // Optimistic mark-as-read immediately so the UI reflects it right away
+    const readEmail = { ...email, is_read: true };
+    setSelected(readEmail);
+    setEmails(prev => prev.map(e => e.id === email.id ? readEmail : e));
+    setThread([{ id: readEmail.id, from: readEmail.from, date: readEmail.date, subject: readEmail.subject, snippet: readEmail.snippet, is_read: true }]);
     setThreadBodies({ [email.id]: null });
     setExpandedThreadIds(new Set([email.id]));
     try {
       const result = await invoke<EmailBody>("fetch_email_body", { messageId: email.id });
       setThreadBodies({ [email.id]: result });
     } catch (e) { setError(String(e)); }
+    // Sync read state to server in background (fire-and-forget)
     if (!email.is_read) {
-      invoke("mark_gmail_email_read", { messageId: email.id, isRead: true })
-        .then(() => {
-          setEmails(prev => prev.map(e => e.id === email.id ? { ...e, is_read: true } : e));
-          setSelected(prev => prev ? { ...prev, is_read: true } : prev);
-        }).catch(() => {});
+      invoke("mark_gmail_email_read", { messageId: email.id, isRead: true }).catch(() => {});
     }
   }
 
@@ -760,6 +818,10 @@ function GmailTab() {
             onReply={d => { setComposeInitial(d); setShowCompose(true); }}
             onReplyAll={d => { setComposeInitial(d); setShowCompose(true); }}
             onForward={d => { setComposeInitial(d); setShowCompose(true); }}
+            onDownloadAttachment={async (messageId, attId, name, ct) => {
+              const data = await invoke<string>("download_gmail_attachment", { messageId, attachmentId: attId });
+              downloadBlob(data, name, ct);
+            }}
           />
         </main>
       </div>
@@ -848,8 +910,11 @@ function OutlookTab() {
   }
 
   async function openEmail(email: OutlookEmail) {
-    setSelected(email);
-    setThread([email]);
+    // Optimistic mark-as-read immediately so the UI reflects it right away
+    const readEmail = { ...email, is_read: true };
+    setSelected(readEmail);
+    setEmails(prev => prev.map(e => e.id === email.id ? readEmail : e));
+    setThread([readEmail]);
     setThreadBodies({ [email.id]: null });
     setExpandedThreadIds(new Set([email.id]));
 
@@ -858,13 +923,9 @@ function OutlookTab() {
       setThreadBodies(prev => ({ ...prev, [email.id]: result }));
     } catch (e) { setError(String(e)); }
 
+    // Sync read state to server in background (fire-and-forget)
     if (!email.is_read) {
-      invoke("mark_outlook_email_read", { messageId: email.id, isRead: true, mailbox })
-        .then(() => {
-          setEmails(prev => prev.map(e => e.id === email.id ? { ...e, is_read: true } : e));
-          setSelected(prev => prev ? { ...prev, is_read: true } : prev);
-        })
-        .catch(() => {});
+      invoke("mark_outlook_email_read", { messageId: email.id, isRead: true, mailbox }).catch(() => {});
     }
 
     if (email.conversation_id) {
@@ -1080,6 +1141,10 @@ function OutlookTab() {
             onReply={d => { setComposeInitial(d); setShowCompose(true); }}
             onReplyAll={d => { setComposeInitial(d); setShowCompose(true); }}
             onForward={d => { setComposeInitial(d); setShowCompose(true); }}
+            onDownloadAttachment={async (messageId, attId, name, ct) => {
+              const data = await invoke<string>("download_outlook_attachment", { messageId, attachmentId: attId, mailbox });
+              downloadBlob(data, name, ct);
+            }}
           />
         </main>
       </div>

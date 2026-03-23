@@ -11,6 +11,13 @@ interface ComposeModalProps {
   defaultQuote?: string;
 }
 
+interface AttachFile {
+  name: string;
+  size: number;
+  data: string;       // base64
+  contentType: string;
+}
+
 type SendState = "idle" | "sending" | "sent" | "error";
 
 export default function ComposeModal({
@@ -31,14 +38,16 @@ export default function ComposeModal({
   const [expanded, setExpanded] = useState(false);
   const [bodyEmpty, setBodyEmpty] = useState(!defaultBody);
   const [showQuote, setShowQuote] = useState(false);
+  const [attachments, setAttachments] = useState<AttachFile[]>([]);
+  const [showLinkDialog, setShowLinkDialog] = useState(false);
+  const [linkUrl, setLinkUrl] = useState("");
 
   const toRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const linkInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    // Set body HTML on mount. Use requestAnimationFrame to ensure the
-    // contentEditable div is fully painted before writing innerHTML —
-    // avoids the content silently disappearing in some Chromium/Tauri builds.
     if (defaultBody) {
       const apply = () => {
         if (bodyRef.current) {
@@ -51,6 +60,13 @@ export default function ComposeModal({
     if (!defaultTo) toRef.current?.focus();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Focus link input when dialog opens
+  useEffect(() => {
+    if (showLinkDialog) {
+      setTimeout(() => linkInputRef.current?.focus(), 30);
+    }
+  }, [showLinkDialog]);
+
   function fmt(command: string, value?: string) {
     document.execCommand(command, false, value);
     bodyRef.current?.focus();
@@ -61,15 +77,63 @@ export default function ComposeModal({
     setBodyEmpty(html === "" || html === "<br>");
   }
 
+  function openLinkDialog() {
+    // Save selection so we can apply it after the dialog
+    setLinkUrl("");
+    setShowLinkDialog(true);
+  }
+
+  function insertLink() {
+    const url = linkUrl.trim();
+    if (url) fmt("createLink", url);
+    setShowLinkDialog(false);
+    setLinkUrl("");
+  }
+
+  function handleLinkKeyDown(e: React.KeyboardEvent) {
+    if (e.key === "Enter") { e.preventDefault(); insertLink(); }
+    if (e.key === "Escape") { setShowLinkDialog(false); setLinkUrl(""); }
+  }
+
+  function handleFilePick(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    files.forEach(file => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = reader.result as string;
+        // result is "data:<mime>;base64,<data>" — strip the prefix
+        const base64 = result.split(",")[1] ?? "";
+        setAttachments(prev => [...prev, {
+          name: file.name,
+          size: file.size,
+          data: base64,
+          contentType: file.type || "application/octet-stream",
+        }]);
+      };
+      reader.readAsDataURL(file);
+    });
+    // Reset so picking the same file again re-triggers
+    e.target.value = "";
+  }
+
+  function removeAttachment(idx: number) {
+    setAttachments(prev => prev.filter((_, i) => i !== idx));
+  }
+
   async function handleSend() {
     if (!to.trim()) { toRef.current?.focus(); return; }
     if (!subject.trim()) { setErrorMsg("Subject is required."); return; }
 
     const bodyHtml = bodyRef.current?.innerHTML ?? "";
-    // Always append the quoted body to the sent email even if collapsed in compose
     const fullBody = defaultQuote ? `${bodyHtml}${defaultQuote}` : bodyHtml;
     setSendState("sending");
     setErrorMsg("");
+
+    const attachPayload = attachments.map(a => ({
+      name: a.name,
+      data: a.data,
+      content_type: a.contentType,
+    }));
 
     try {
       const cmd = provider === "gmail" ? "send_gmail_email" : "send_outlook_email";
@@ -78,6 +142,7 @@ export default function ComposeModal({
         subject: subject.trim(),
         body: fullBody,
         cc: cc.trim() || null,
+        attachments: attachPayload.length > 0 ? attachPayload : null,
         ...(provider === "outlook" ? { mailbox: mailbox || null } : {}),
       });
       setSendState("sent");
@@ -93,11 +158,17 @@ export default function ComposeModal({
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") handleSend();
   }
 
+  function formatSize(bytes: number) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
   const containerStyle: React.CSSProperties = minimized
     ? { width: 300, height: 48 }
     : expanded
     ? { width: "min(860px, 88vw)", height: "85vh", top: "50%", left: "50%", transform: "translate(-50%, -50%)", bottom: "unset", right: "unset" }
-    : { width: 560, height: 540 };
+    : { width: 560, height: attachments.length > 0 ? 580 : 540 };
 
   return (
     <>
@@ -197,6 +268,26 @@ export default function ComposeModal({
               </div>
             )}
 
+            {/* ── Attachments chips ── */}
+            {attachments.length > 0 && (
+              <div className="compose-attachments">
+                {attachments.map((f, i) => (
+                  <div key={i} className="compose-attach-chip">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                    </svg>
+                    <span className="compose-attach-name">{f.name}</span>
+                    <span className="compose-attach-size">{formatSize(f.size)}</span>
+                    <button className="compose-attach-remove" onClick={() => removeAttachment(i)} title="Remove">
+                      <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M1 1l10 10M11 1L1 11" />
+                      </svg>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
             {errorMsg && <p className="compose-error">{errorMsg}</p>}
 
             {/* ── Toolbar + Send ── */}
@@ -230,15 +321,26 @@ export default function ComposeModal({
                   </svg>
                 </FmtBtn>
                 <div className="compose-divider" />
-                <FmtBtn title="Insert link" onClick={() => {
-                  const url = window.prompt("URL:");
-                  if (url) fmt("createLink", url);
-                }}>
+                <FmtBtn title="Insert link" onClick={openLinkDialog}>
                   <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5">
                     <path d="M5.5 8.5a3 3 0 0 0 4.2 0l1.5-1.5a3 3 0 0 0-4.2-4.2L6 3.8" />
                     <path d="M8.5 5.5a3 3 0 0 0-4.2 0L2.8 7A3 3 0 0 0 7 11.2l1-.9" />
                   </svg>
                 </FmtBtn>
+                <div className="compose-divider" />
+                {/* Attach file button */}
+                <FmtBtn title="Attach file" onClick={() => fileInputRef.current?.click()}>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                  </svg>
+                </FmtBtn>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  style={{ display: "none" }}
+                  onChange={handleFilePick}
+                />
               </div>
 
               <div className="compose-send-row">
@@ -261,6 +363,32 @@ export default function ComposeModal({
                 </div>
               </div>
             </div>
+
+            {/* ── Custom link dialog ── */}
+            {showLinkDialog && (
+              <div className="compose-link-dialog-overlay" onClick={() => { setShowLinkDialog(false); setLinkUrl(""); }}>
+                <div className="compose-link-dialog" onClick={e => e.stopPropagation()}>
+                  <p className="compose-link-dialog-title">Insert link</p>
+                  <input
+                    ref={linkInputRef}
+                    type="url"
+                    className="compose-link-input"
+                    placeholder="https://example.com"
+                    value={linkUrl}
+                    onChange={e => setLinkUrl(e.target.value)}
+                    onKeyDown={handleLinkKeyDown}
+                  />
+                  <div className="compose-link-dialog-btns">
+                    <button className="compose-link-cancel" onClick={() => { setShowLinkDialog(false); setLinkUrl(""); }}>
+                      Cancel
+                    </button>
+                    <button className="compose-link-insert" onClick={insertLink}>
+                      Insert
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </>
         )}
       </div>

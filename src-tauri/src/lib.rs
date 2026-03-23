@@ -235,6 +235,13 @@ pub struct EmailBody {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+pub struct ComposeAttachment {
+    pub name: String,
+    pub data: String,         // base64-encoded file bytes
+    pub content_type: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 pub struct OutlookEmail {
     pub id: String,
     pub subject: String,
@@ -904,7 +911,78 @@ async fn fetch_email_body(
     let plain = find_body(&msg["payload"], "text/plain")
         .or_else(|| msg["snippet"].as_str().map(|s| s.to_string()));
 
-    Ok(EmailBody { html, plain, attachments: vec![] })
+    let mut attachments = vec![];
+    find_attachments(&msg["payload"], &mut attachments);
+
+    Ok(EmailBody { html, plain, attachments })
+}
+
+// ─── Tauri command: download_gmail_attachment ────────────────────────────────
+
+#[tauri::command]
+async fn download_gmail_attachment(
+    message_id: String,
+    attachment_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let email = current_email(&state)?;
+    let cfg = gws_config_dir(&email);
+    let params = serde_json::json!({
+        "userId": "me",
+        "messageId": message_id,
+        "id": attachment_id,
+    })
+    .to_string();
+
+    let result = tokio::task::spawn_blocking(move || {
+        run_gws_json(
+            &cfg,
+            &["gmail", "users", "messages", "attachments", "get", "--params", &params],
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // Gmail returns URL-safe base64 (- and _); convert to standard base64 for atob()
+    let url_safe = result["data"].as_str().unwrap_or("").to_string();
+    Ok(url_safe.replace('-', "+").replace('_', "/"))
+}
+
+// ─── Tauri command: download_outlook_attachment ───────────────────────────────
+
+#[tauri::command]
+async fn download_outlook_attachment(
+    message_id: String,
+    attachment_id: String,
+    mailbox: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let token = get_graph_token(&state.http_client).await?;
+    let mb = mailbox
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("No mailbox specified")?
+        .to_string();
+
+    let resp: serde_json::Value = state
+        .http_client
+        .get(format!(
+            "{}/users/{}/messages/{}/attachments/{}",
+            GRAPH_API_BASE, mb, message_id, attachment_id
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Some(err) = resp["error"]["message"].as_str() {
+        return Err(format!("Graph API error: {}", err));
+    }
+
+    Ok(resp["contentBytes"].as_str().unwrap_or("").to_string())
 }
 
 // ─── Tauri command: mark_as_read ─────────────────────────────────────────────
@@ -960,21 +1038,52 @@ async fn send_gmail_email(
     subject: String,
     body: String,
     cc: Option<String>,
+    attachments: Option<Vec<ComposeAttachment>>,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     let email = current_email(&state)?;
     let cfg = gws_config_dir(&email);
 
-    let mut raw = format!(
-        "To: {to}\r\nSubject: {subject}\r\n\
-         MIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\n"
-    );
+    let atts = attachments.unwrap_or_default();
+    let mut raw = format!("To: {to}\r\nSubject: {subject}\r\n");
     if let Some(ref c) = cc {
         if !c.trim().is_empty() {
             raw.push_str(&format!("Cc: {}\r\n", c.trim()));
         }
     }
-    raw.push_str(&format!("\r\n{}", body));
+    raw.push_str("MIME-Version: 1.0\r\n");
+
+    if atts.is_empty() {
+        raw.push_str("Content-Type: text/html; charset=UTF-8\r\n");
+        raw.push_str(&format!("\r\n{}", body));
+    } else {
+        let boundary = "==_MailFusion_Boundary==";
+        raw.push_str(&format!("Content-Type: multipart/mixed; boundary=\"{}\"\r\n\r\n", boundary));
+        // HTML body part
+        let body_b64 = general_purpose::STANDARD.encode(body.as_bytes());
+        raw.push_str(&format!("--{}\r\n", boundary));
+        raw.push_str("Content-Type: text/html; charset=UTF-8\r\n");
+        raw.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+        for chunk in body_b64.as_bytes().chunks(76) {
+            raw.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+            raw.push_str("\r\n");
+        }
+        raw.push_str("\r\n");
+        // Attachment parts
+        for att in &atts {
+            raw.push_str(&format!("--{}\r\n", boundary));
+            raw.push_str(&format!("Content-Type: {}\r\n", att.content_type));
+            raw.push_str("Content-Transfer-Encoding: base64\r\n");
+            raw.push_str(&format!("Content-Disposition: attachment; filename=\"{}\"\r\n\r\n", att.name));
+            for chunk in att.data.as_bytes().chunks(76) {
+                raw.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+                raw.push_str("\r\n");
+            }
+            raw.push_str("\r\n");
+        }
+        raw.push_str(&format!("--{}--\r\n", boundary));
+    }
+
     let encoded = general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes());
 
     let path_params = serde_json::json!({ "userId": "me" }).to_string();
@@ -1057,6 +1166,24 @@ fn parse_email_header(msg: serde_json::Value, id: String) -> EmailHeader {
         date: get("Date"),
         snippet: msg["snippet"].as_str().unwrap_or("").to_string(),
         is_read: !label_ids.contains(&"UNREAD"),
+    }
+}
+
+fn find_attachments(part: &serde_json::Value, out: &mut Vec<AttachmentInfo>) {
+    let filename = part["filename"].as_str().unwrap_or("");
+    let att_id = part["body"]["attachmentId"].as_str().unwrap_or("");
+    if !filename.is_empty() && !att_id.is_empty() {
+        out.push(AttachmentInfo {
+            id: att_id.to_string(),
+            name: filename.to_string(),
+            size: part["body"]["size"].as_i64().unwrap_or(0),
+            content_type: part["mimeType"].as_str().unwrap_or("application/octet-stream").to_string(),
+        });
+    }
+    if let Some(parts) = part["parts"].as_array() {
+        for p in parts {
+            find_attachments(p, out);
+        }
     }
 }
 
@@ -1145,6 +1272,7 @@ async fn send_outlook_email(
     body: String,
     cc: Option<String>,
     mailbox: Option<String>,
+    attachments: Option<Vec<ComposeAttachment>>,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     let token = get_graph_token(&state.http_client).await?;
@@ -1162,6 +1290,17 @@ async fn send_outlook_email(
         if !c.trim().is_empty() {
             message["ccRecipients"] =
                 serde_json::json!([{ "emailAddress": { "address": c.trim() } }]);
+        }
+    }
+    if let Some(atts) = attachments {
+        if !atts.is_empty() {
+            let att_json: Vec<serde_json::Value> = atts.iter().map(|a| serde_json::json!({
+                "@odata.type": "#microsoft.graph.fileAttachment",
+                "name": a.name,
+                "contentType": a.content_type,
+                "contentBytes": a.data,
+            })).collect();
+            message["attachments"] = serde_json::json!(att_json);
         }
     }
     let resp = state
@@ -1468,6 +1607,7 @@ pub fn run() {
             fetch_emails,           // alias
             fetch_gmail_sent_emails, // alias
             fetch_email_body,
+            download_gmail_attachment,
             mark_as_read,
             mark_gmail_email_read,  // alias
             send_gmail_email,
@@ -1479,6 +1619,7 @@ pub fn run() {
             fetch_outlook_sent_emails,
             fetch_outlook_thread,
             mark_outlook_email_read,
+            download_outlook_attachment,
             // Misc
             read_note,
             write_note,
