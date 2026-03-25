@@ -532,6 +532,14 @@ function GmailTab() {
   const [showCompose, setShowCompose] = useState(false);
   const [composeInitial, setComposeInitial] = useState<ComposeInitial | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
+  const [silentRefreshing, setSilentRefreshing] = useState(false);
+  const refreshTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const silentRefreshRef = useRef<() => void>(() => {});
+  const isRefreshingRef = useRef(false);
+  const [searchQuery, setSearchQuery] = useState("");
+
+  const REFRESH_MS = 2 * 60 * 1000; // 2 minutes
 
   // On mount: try to restore an existing gws session.
   // restore_session() reads session.json files and verifies each one with gws.
@@ -541,6 +549,40 @@ function GmailTab() {
   useEffect(() => {
     if (currentAccount) loadEmails(folder);
   }, [folder, currentAccount]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Keep the refresh callback in sync with the latest closure on every render.
+  // This lets the stable interval below always see fresh state without restarting.
+  useEffect(() => {
+    silentRefreshRef.current = async () => {
+      if (!currentAccount || isRefreshingRef.current) return;
+      isRefreshingRef.current = true;
+      setSilentRefreshing(true);
+      try {
+        const cmd = folder === "sent" ? "fetch_gmail_sent_emails" : "fetch_emails";
+        const result = await invoke<EmailHeader[]>(cmd);
+        setEmails(result);
+        setLastRefreshed(new Date());
+      } catch { /* silent — don't surface background errors */ }
+      finally { setSilentRefreshing(false); isRefreshingRef.current = false; }
+    };
+  });
+
+  // Stable interval — starts once per account, never restarts on folder change.
+  // The ref above ensures the callback always uses the current folder/state.
+  useEffect(() => {
+    if (!currentAccount) return;
+    const id = setInterval(() => silentRefreshRef.current(), REFRESH_MS);
+    refreshTimerRef.current = id;
+    return () => clearInterval(id);
+  }, [currentAccount]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  function silentRefresh() {
+    silentRefreshRef.current();
+  }
+
+  function fmtRefreshed(d: Date): string {
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
 
   async function init() {
     setAuthLoading(true);
@@ -619,6 +661,7 @@ function GmailTab() {
       const cmd = f === "sent" ? "fetch_gmail_sent_emails" : "fetch_emails";
       const result = await invoke<EmailHeader[]>(cmd);
       setEmails(result);
+      setLastRefreshed(new Date());
     } catch (e) { setError(String(e)); }
     finally { setEmailsLoading(false); }
   }
@@ -759,9 +802,26 @@ function GmailTab() {
             </div>
 
             <div className="header-row2" style={{ marginTop: 6 }}>
-              <button className="btn-outline small" onClick={() => loadEmails(folder)} disabled={emailsLoading}>
-                {emailsLoading ? "…" : "Refresh"}
-              </button>
+              <div className="refresh-group">
+                <button
+                  className="btn-refresh"
+                  title="Refresh inbox"
+                  disabled={emailsLoading || silentRefreshing}
+                  onClick={() => { silentRefresh(); if (refreshTimerRef.current) { clearInterval(refreshTimerRef.current); refreshTimerRef.current = setInterval(() => silentRefreshRef.current(), REFRESH_MS); } }}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"
+                    className={silentRefreshing ? "spin-icon" : ""}>
+                    <polyline points="1 4 1 10 7 10" />
+                    <path d="M3.51 15a9 9 0 1 0 .49-3.51" />
+                  </svg>
+                </button>
+                {silentRefreshing
+                  ? <span className="last-refreshed refreshing-text">Refreshing…</span>
+                  : lastRefreshed
+                  ? <span className="last-refreshed">Updated {fmtRefreshed(lastRefreshed)}</span>
+                  : null
+                }
+              </div>
               <button className="btn-compose" onClick={() => setShowCompose(true)}>
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
                   <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
@@ -773,16 +833,38 @@ function GmailTab() {
           </div>
 
           <div style={{ display: "flex", gap: 6, padding: "8px 12px", borderBottom: "1px solid #e0e0e0" }}>
-            <button className={`btn-folder${folder === "inbox" ? " active" : ""}`} onClick={() => setFolder("inbox")}>Inbox</button>
-            <button className={`btn-folder${folder === "sent" ? " active" : ""}`} onClick={() => setFolder("sent")}>Sent</button>
+            <button className={`btn-folder${folder === "inbox" ? " active" : ""}`} onClick={() => { setFolder("inbox"); setSearchQuery(""); }}>Inbox</button>
+            <button className={`btn-folder${folder === "sent" ? " active" : ""}`} onClick={() => { setFolder("sent"); setSearchQuery(""); }}>Sent</button>
           </div>
 
-          {emailsLoading ? (
-            <div className="list-placeholder"><div className="splash-spinner small" /></div>
-          ) : emails.length === 0 ? (
-            <div className="list-placeholder">No emails found</div>
-          ) : (
-            emails.map((email) => (
+          <div className="search-bar">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" className="search-icon">
+              <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <input
+              type="text"
+              className="search-input"
+              placeholder="Search emails…"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+            />
+            {searchQuery && (
+              <button className="search-clear" onClick={() => setSearchQuery("")}>✕</button>
+            )}
+          </div>
+
+          {(() => {
+            const q = searchQuery.trim().toLowerCase();
+            const filtered = q
+              ? emails.filter(e =>
+                  e.from.toLowerCase().includes(q) ||
+                  e.subject.toLowerCase().includes(q) ||
+                  e.snippet.toLowerCase().includes(q)
+                )
+              : emails;
+            if (emailsLoading) return <div className="list-placeholder"><div className="splash-spinner small" /></div>;
+            if (filtered.length === 0) return <div className="list-placeholder">{q ? `No results for "${searchQuery}"` : "No emails found"}</div>;
+            return filtered.map((email) => (
               <div
                 key={email.id}
                 className={`email-item${selected?.id === email.id ? " active" : ""}${!email.is_read ? " unread" : ""}`}
@@ -801,8 +883,8 @@ function GmailTab() {
                 </div>
                 {!email.is_read && <div className="unread-dot" />}
               </div>
-            ))
-          )}
+            ));
+          })()}
         </aside>
 
         <main className="reading-pane">
@@ -859,11 +941,51 @@ function OutlookTab() {
   const [dialogError, setDialogError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
+  const [silentRefreshing, setSilentRefreshing] = useState(false);
+  const refreshTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const silentRefreshRef = useRef<() => void>(() => {});
+  const isRefreshingRef = useRef(false);
+  const [searchQuery, setSearchQuery] = useState("");
+
+  const REFRESH_MS = 2 * 60 * 1000; // 2 minutes
 
   // Only load when a mailbox is set; switching folder re-loads.
   useEffect(() => {
     if (mailbox) loadEmails(folder, mailbox);
   }, [folder, mailbox]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Keep the refresh callback in sync with the latest closure on every render.
+  useEffect(() => {
+    silentRefreshRef.current = async () => {
+      if (!mailbox || isRefreshingRef.current) return;
+      isRefreshingRef.current = true;
+      setSilentRefreshing(true);
+      try {
+        const cmd = folder === "sent" ? "fetch_outlook_sent_emails" : "fetch_outlook_emails";
+        const result = await invoke<OutlookEmail[]>(cmd, { mailbox });
+        setEmails(result);
+        setLastRefreshed(new Date());
+      } catch { /* silent */ }
+      finally { setSilentRefreshing(false); isRefreshingRef.current = false; }
+    };
+  });
+
+  // Stable interval — starts once per mailbox, never restarts on folder change.
+  useEffect(() => {
+    if (!mailbox) return;
+    const id = setInterval(() => silentRefreshRef.current(), REFRESH_MS);
+    refreshTimerRef.current = id;
+    return () => clearInterval(id);
+  }, [mailbox]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  function silentRefresh() {
+    silentRefreshRef.current();
+  }
+
+  function fmtRefreshed(d: Date): string {
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
 
   async function loadEmails(f: "inbox" | "sent", mb: string) {
     setLoading(true); setError(null); setSelected(null);
@@ -872,6 +994,7 @@ function OutlookTab() {
       const cmd = f === "sent" ? "fetch_outlook_sent_emails" : "fetch_outlook_emails";
       const result = await invoke<OutlookEmail[]>(cmd, { mailbox: mb });
       setEmails(result);
+      setLastRefreshed(new Date());
     } catch (e) { setError(String(e)); }
     finally { setLoading(false); }
   }
@@ -1067,9 +1190,26 @@ function OutlookTab() {
               </button>
             </div>
             <div className="header-row2">
-              <button className="btn-outline small" onClick={() => loadEmails(folder, mailbox)} disabled={loading}>
-                {loading ? "…" : "Refresh"}
-              </button>
+              <div className="refresh-group">
+                <button
+                  className="btn-refresh"
+                  title="Refresh inbox"
+                  disabled={loading || silentRefreshing}
+                  onClick={() => { silentRefresh(); if (refreshTimerRef.current) { clearInterval(refreshTimerRef.current); refreshTimerRef.current = setInterval(() => silentRefreshRef.current(), REFRESH_MS); } }}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"
+                    className={silentRefreshing ? "spin-icon" : ""}>
+                    <polyline points="1 4 1 10 7 10" />
+                    <path d="M3.51 15a9 9 0 1 0 .49-3.51" />
+                  </svg>
+                </button>
+                {silentRefreshing
+                  ? <span className="last-refreshed refreshing-text">Refreshing…</span>
+                  : lastRefreshed
+                  ? <span className="last-refreshed">Updated {fmtRefreshed(lastRefreshed)}</span>
+                  : null
+                }
+              </div>
               <button className="btn-compose" onClick={() => setShowCompose(true)}>
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
                   <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
@@ -1084,24 +1224,46 @@ function OutlookTab() {
           <div style={{ display: "flex", gap: 6, padding: "8px 12px", borderBottom: "1px solid #e0e0e0" }}>
             <button
               className={`btn-folder${folder === "inbox" ? " active" : ""}`}
-              onClick={() => setFolder("inbox")}
+              onClick={() => { setFolder("inbox"); setSearchQuery(""); }}
             >
               Inbox
             </button>
             <button
               className={`btn-folder${folder === "sent" ? " active" : ""}`}
-              onClick={() => setFolder("sent")}
+              onClick={() => { setFolder("sent"); setSearchQuery(""); }}
             >
               Sent
             </button>
           </div>
 
-          {loading ? (
-            <div className="list-placeholder"><div className="splash-spinner small" /></div>
-          ) : emails.length === 0 ? (
-            <div className="list-placeholder">No emails found</div>
-          ) : (
-            emails.map((email) => (
+          <div className="search-bar">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" className="search-icon">
+              <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <input
+              type="text"
+              className="search-input"
+              placeholder="Search emails…"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+            />
+            {searchQuery && (
+              <button className="search-clear" onClick={() => setSearchQuery("")}>✕</button>
+            )}
+          </div>
+
+          {(() => {
+            const q = searchQuery.trim().toLowerCase();
+            const filtered = q
+              ? emails.filter(e =>
+                  e.from.toLowerCase().includes(q) ||
+                  e.subject.toLowerCase().includes(q) ||
+                  e.snippet.toLowerCase().includes(q)
+                )
+              : emails;
+            if (loading) return <div className="list-placeholder"><div className="splash-spinner small" /></div>;
+            if (filtered.length === 0) return <div className="list-placeholder">{q ? `No results for "${searchQuery}"` : "No emails found"}</div>;
+            return filtered.map((email) => (
               <div
                 key={email.id}
                 className={`email-item${selected?.id === email.id ? " active" : ""}${!email.is_read ? " unread" : ""}`}
@@ -1122,8 +1284,8 @@ function OutlookTab() {
                 </div>
                 {!email.is_read && <div className="unread-dot" />}
               </div>
-            ))
-          )}
+            ));
+          })()}
           </>
           )}
         </aside>

@@ -23,6 +23,11 @@ const NPM_BIN: &str = "npm.cmd";
 #[cfg(not(windows))]
 const NPM_BIN: &str = "npm";
 
+#[cfg(windows)]
+const GCLOUD_BIN: &str = "gcloud.cmd";
+#[cfg(not(windows))]
+const GCLOUD_BIN: &str = "gcloud";
+
 // ─── Azure / Outlook constants (still compile-time for Outlook REST) ──────────
 const AZURE_TENANT_ID: &str = env!("AZURE_TENANT_ID");
 const AZURE_CLIENT_ID: &str = env!("AZURE_CLIENT_ID");
@@ -446,6 +451,204 @@ fn open_in_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
+// ─── gcloud helpers ───────────────────────────────────────────────────────────
+
+/// Converts a Gmail address into a valid GCP project ID.
+/// Rules: lowercase, [a-z0-9-] only, 6-30 chars, must start with a letter.
+/// We prefix with "mailfusion-" (11 chars) and use up to 19 chars from the email.
+fn make_project_id(email: &str) -> String {
+    // Lowercase, replace @ and . with -, strip everything else
+    let mut raw = String::new();
+    let mut last_dash = false;
+    for c in email.to_lowercase().chars() {
+        let out = if c.is_ascii_alphanumeric() {
+            last_dash = false;
+            c
+        } else {
+            if last_dash { continue; }
+            last_dash = true;
+            '-'
+        };
+        raw.push(out);
+    }
+    let raw = raw.trim_matches('-');
+    // Truncate so "mailfusion-{raw}" fits in 30 chars
+    let max_suffix = 19usize; // 30 - len("mailfusion-") = 19
+    let suffix = if raw.len() > max_suffix { &raw[..max_suffix] } else { raw };
+    let suffix = suffix.trim_end_matches('-');
+    format!("mailfusion-{}", suffix)
+}
+
+/// Runs `gcloud auth login` (standard localhost-redirect flow).
+/// gcloud opens the browser itself via its built-in launcher; we just wait for it to exit.
+/// NOTE: --no-launch-browser uses the deprecated OOB redirect URI which Google blocked in 2022.
+fn run_gcloud_auth_login() -> Result<(), String> {
+    let mut cmd = std::process::Command::new(GCLOUD_BIN);
+    cmd.args(["auth", "login"])
+        .env("PATH", augmented_path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    no_window(&mut cmd);
+
+    let status = cmd.status()
+        .map_err(|e| format!("Failed to start gcloud auth login: {}", e))?;
+
+    if status.success() { Ok(()) }
+    else { Err("Google sign-in failed or was cancelled. Please try again.".to_string()) }
+}
+
+/// Returns the active gcloud account email after a successful `gcloud auth login`.
+fn get_gcloud_account() -> Result<String, String> {
+    let mut cmd = std::process::Command::new(GCLOUD_BIN);
+    cmd.args(["auth", "list", "--filter=status:ACTIVE", "--format=value(account)"])
+        .env("PATH", augmented_path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    no_window(&mut cmd);
+
+    let out = cmd.output().map_err(|e| format!("gcloud auth list failed: {}", e))?;
+    let email = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let email = email.lines().next().unwrap_or("").trim().to_string();
+    if email.is_empty() {
+        Err("Could not detect Google account. Please sign in again.".to_string())
+    } else {
+        Ok(email)
+    }
+}
+
+/// Runs a gcloud subcommand and returns stdout on success.
+/// Returns Err with stderr text on failure — callers decide if the error is ignorable.
+fn run_gcloud_command(args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new(GCLOUD_BIN);
+    cmd.args(args)
+        .env("PATH", augmented_path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    no_window(&mut cmd);
+
+    let out = cmd.output().map_err(|e| format!("gcloud command failed: {}", e))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+// ─── GCP project + OAuth credential helpers ───────────────────────────────────
+
+/// Creates a new GCP project. Silently succeeds if it already exists.
+fn create_gcp_project(project_id: &str) -> Result<(), String> {
+    match run_gcloud_command(&["projects", "create", project_id]) {
+        Ok(_) => Ok(()),
+        Err(e) if e.contains("already exists") || e.contains("ALREADY_EXISTS") => Ok(()),
+        Err(e) => Err(format!("Failed to create GCP project '{}': {}", project_id, e)),
+    }
+}
+
+/// Enables the Gmail API and IAP API on the project (needed to create OAuth clients).
+fn enable_apis(project_id: &str) -> Result<(), String> {
+    run_gcloud_command(&[
+        "services", "enable",
+        "gmail.googleapis.com",
+        "iap.googleapis.com",
+        "cloudresourcemanager.googleapis.com",
+        "--project", project_id,
+    ])
+    .map(|_| ())
+    .map_err(|e| format!("Failed to enable APIs: {}", e))
+}
+
+/// Creates (or retrieves existing) OAuth consent screen brand.
+/// Returns the brand resource name, e.g. "projects/123456/brands/123456".
+fn create_or_get_oauth_brand(project_id: &str, support_email: &str) -> Result<String, String> {
+    let support_arg = format!("--support_email={}", support_email);
+    let result = run_gcloud_command(&[
+        "alpha", "iap", "oauth-brands", "create",
+        "--application_title=MailFusion",
+        &support_arg,
+        "--project", project_id,
+        "--format=json",
+    ]);
+
+    let json_str = match result {
+        Ok(s) => s,
+        Err(e) if e.contains("ALREADY_EXISTS") || e.to_lowercase().contains("already exists") => {
+            // Retrieve the existing brand
+            let list = run_gcloud_command(&[
+                "alpha", "iap", "oauth-brands", "list",
+                "--project", project_id,
+                "--format=json",
+            ])
+            .map_err(|le| format!("Failed to list OAuth brands: {}", le))?;
+            let v: serde_json::Value = serde_json::from_str(&list)
+                .map_err(|e| format!("Failed to parse brands list: {}", e))?;
+            return v.as_array()
+                .and_then(|a| a.first())
+                .and_then(|b| b["name"].as_str())
+                .map(|s| s.to_string())
+                .ok_or_else(|| "No existing OAuth brands found in project".to_string());
+        }
+        Err(e) => return Err(format!("Failed to create OAuth consent screen: {}", e)),
+    };
+
+    let v: serde_json::Value = serde_json::from_str(&json_str)
+        .map_err(|e| format!("Failed to parse brand response: {}", e))?;
+    v["name"].as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| format!("No 'name' field in brand response: {}", json_str))
+}
+
+/// Creates a new OAuth 2.0 client under the given brand.
+/// Returns (client_id, client_secret).
+fn create_oauth_client(brand_name: &str) -> Result<(String, String), String> {
+    let out = run_gcloud_command(&[
+        "alpha", "iap", "oauth-clients", "create",
+        brand_name,
+        "--display_name=MailFusion Desktop",
+        "--format=json",
+    ])
+    .map_err(|e| format!("Failed to create OAuth client: {}", e))?;
+
+    let v: serde_json::Value = serde_json::from_str(&out)
+        .map_err(|e| format!("Failed to parse OAuth client response: {}", e))?;
+
+    // client_id is the last path segment of the resource "name" field
+    let name = v["name"].as_str().unwrap_or("");
+    let client_id = name.split('/').last()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Could not parse client_id from resource name: {}", name))?
+        .to_string();
+
+    let secret = v["secret"].as_str()
+        .ok_or_else(|| "No 'secret' field in OAuth client response".to_string())?
+        .to_string();
+
+    Ok((client_id, secret))
+}
+
+/// Writes Google's client_secret.json to the gws config dir.
+/// Uses "web" type (IAP-created clients are Web Application type).
+fn write_client_secret_json(
+    config_dir: &std::path::Path,
+    client_id: &str,
+    secret: &str,
+) -> Result<(), String> {
+    let json = serde_json::json!({
+        "web": {
+            "client_id": client_id,
+            "client_secret": secret,
+            "redirect_uris": ["http://localhost"],
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token"
+        }
+    });
+    std::fs::write(
+        config_dir.join("client_secret.json"),
+        serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("Failed to write client_secret.json: {}", e))
+}
+
 /// Spawns `gws auth login` with stdout piped.
 ///
 /// A background thread reads gws output line by line.  The moment a line
@@ -542,6 +745,7 @@ fn run_gws_auth_cmd(
 
 /// `gws auth setup` — creates a GCP project, enables the Gmail API, and logs in.
 /// This is the one-time setup step; it does not require a client_secret.json.
+#[allow(dead_code)]
 fn run_gws_auth_setup(config_dir: &std::path::Path, app: &tauri::AppHandle) -> Result<(), String> {
     run_gws_auth_cmd(&["auth", "setup"], config_dir, app)
 }
@@ -625,15 +829,19 @@ async fn fetch_gws_inbox(
 
 // ─── Tauri command: authenticate ─────────────────────────────────────────────
 //
-// 7-step flow:
-//   1. Install gws CLI (npm, one-time)
-//   2. Install gcloud SDK (one-time, ~400 MB)
-//   3. Create staging config dir
-//   4. `gws auth setup` — opens browser for gcloud auth + creates GCP project,
-//      enables Gmail API, generates OAuth credentials, runs Gmail consent flow
-//   5. Verify access + read authenticated email via `gmail users getProfile`
-//   6. Move staging dir → per-user config location
-//   7. Persist session + account list + fetch inbox
+// 12-step flow:
+//   1.  Install gws CLI (npm, one-time)
+//   2.  Install gcloud SDK (one-time)
+//   3.  gcloud auth login  → Google account sign-in, browser-based
+//   4.  gcloud auth list   → extract authenticated email
+//   5.  Fast-path: if gws already works for this email, skip to inbox
+//   6.  gcloud projects create mailfusion-{email}  → new GCP project
+//   7.  gcloud services enable gmail + iap APIs
+//   8.  gcloud alpha iap oauth-brands create  → OAuth consent screen
+//   9.  gcloud alpha iap oauth-clients create → fetch client_id + secret
+//   10. Write client_secret.json to local gws config dir
+//   11. gws auth login -s gmail  → Gmail OAuth consent in browser
+//   12. Verify email + persist session + fetch inbox
 
 #[tauri::command]
 async fn authenticate(
@@ -643,110 +851,115 @@ async fn authenticate(
 
     // ── Step 1: check / install gws CLI ──────────────────────────────────────
     emit_status(&app, "Checking Google Workspace CLI…");
-    let gws_ok = tokio::task::spawn_blocking(gws_is_installed)
-        .await
-        .unwrap_or(false);
+    let gws_ok = tokio::task::spawn_blocking(gws_is_installed).await.unwrap_or(false);
     if !gws_ok {
         emit_status(&app, "Installing Google Workspace CLI (one-time)…");
-        tokio::task::spawn_blocking(install_gws)
-            .await
-            .map_err(|e| e.to_string())??;
-        emit_status(&app, "Google Workspace CLI installed.");
+        tokio::task::spawn_blocking(install_gws).await.map_err(|e| e.to_string())??;
     }
 
     // ── Step 2: check / install gcloud SDK ───────────────────────────────────
     emit_status(&app, "Checking Google Cloud SDK…");
-    let gcloud_ok = tokio::task::spawn_blocking(gcloud_is_installed)
-        .await
-        .unwrap_or(false);
+    let gcloud_ok = tokio::task::spawn_blocking(gcloud_is_installed).await.unwrap_or(false);
     if !gcloud_ok {
         emit_status(&app, "Installing Google Cloud SDK (one-time, ~400 MB)…");
-        tokio::task::spawn_blocking(install_gcloud)
-            .await
-            .map_err(|e| e.to_string())??;
-        emit_status(&app, "Google Cloud SDK installed.");
+        tokio::task::spawn_blocking(install_gcloud).await.map_err(|e| e.to_string())??;
     }
 
-    // ── Step 3: create staging config dir ────────────────────────────────────
-    // Use a timestamp-based name since we don't know the email yet.
-    // Renamed to the final per-user location after step 5 verifies the email.
-    emit_status(&app, "Preparing workspace…");
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let staging_dir = mailfusion_config_dir()
-        .join("users")
-        .join(format!("_pending_{}", ts));
-    let staging_clone = staging_dir.clone();
-    tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(&staging_clone).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    // ── Step 3: gcloud auth login ─────────────────────────────────────────────
+    // gcloud opens the browser itself via localhost redirect (OAuth PKCE).
+    // We emit the status label first so the user knows what's happening.
+    emit_status(&app, "Opening browser — sign in with your Google account…");
+    tokio::task::spawn_blocking(run_gcloud_auth_login)
+        .await.map_err(|e| e.to_string())??;
 
-    // ── Step 4: gws auth setup ────────────────────────────────────────────────
-    // gws auth setup handles everything in one browser flow:
-    //   - authenticates with gcloud (Google account chooser opens in browser)
-    //   - creates a GCP project
-    //   - enables the Gmail API
-    //   - generates OAuth client credentials (client_secret.json)
-    //   - runs the Gmail OAuth consent flow
-    // No separate gcloud auth login is needed.
-    emit_status(&app, "Opening browser — sign in with Google to set up your account…");
-    let staging_for_setup = staging_dir.clone();
-    let app_for_setup = app.clone();
-    tokio::task::spawn_blocking(move || {
-        run_gws_auth_setup(&staging_for_setup, &app_for_setup)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    emit_status(&app, "Google Cloud app and credentials ready.");
+    // ── Step 4: get email from gcloud ────────────────────────────────────────
+    emit_status(&app, "Detecting your Google account…");
+    let email = tokio::task::spawn_blocking(get_gcloud_account)
+        .await.map_err(|e| e.to_string())??;
+    emit_status(&app, &format!("Logged in as {} — setting up your project…", email));
 
-    // ── Step 6: verify Gmail access and confirm the authenticated email ───────
+    // ── Step 5: fast-path — skip setup if gws already works for this account ──
+    let cfg = gws_config_dir(&email);
+    if cfg.exists() {
+        let cfg5 = cfg.clone();
+        let params5 = serde_json::json!({ "userId": "me" }).to_string();
+        if let Ok(Ok(profile)) = tokio::task::spawn_blocking(move || {
+            run_gws_json(&cfg5, &["gmail", "users", "getProfile", "--params", &params5])
+        }).await {
+            if profile["emailAddress"].as_str().is_some() {
+                emit_status(&app, "Loading your inbox…");
+                let ve = email.clone();
+                tokio::task::spawn_blocking(move || write_session(&ve))
+                    .await.map_err(|e| e.to_string())??;
+                add_account(&email)?;
+                *state.current_account.lock().unwrap() = Some(email.clone());
+                return fetch_gws_inbox(&email, "INBOX", 25).await;
+            }
+        }
+    }
+
+    // ── Step 6: create GCP project ───────────────────────────────────────────
+    let project_id = make_project_id(&email);
+    emit_status(&app, &format!("Creating GCP project {}…", project_id));
+    let pid6 = project_id.clone();
+    tokio::task::spawn_blocking(move || create_gcp_project(&pid6))
+        .await.map_err(|e| e.to_string())??;
+
+    // ── Step 7: enable Gmail + IAP APIs ──────────────────────────────────────
+    emit_status(&app, "Enabling Gmail API…");
+    let pid7 = project_id.clone();
+    tokio::task::spawn_blocking(move || enable_apis(&pid7))
+        .await.map_err(|e| e.to_string())??;
+
+    // ── Step 8: create OAuth consent screen ──────────────────────────────────
+    emit_status(&app, "Setting up OAuth consent screen…");
+    let pid8 = project_id.clone();
+    let email8 = email.clone();
+    let brand_name = tokio::task::spawn_blocking(move || create_or_get_oauth_brand(&pid8, &email8))
+        .await.map_err(|e| e.to_string())??;
+
+    // ── Step 9: create OAuth client → fetch client_id + secret ───────────────
+    emit_status(&app, "Generating OAuth credentials…");
+    let (client_id, client_secret) = tokio::task::spawn_blocking(move || create_oauth_client(&brand_name))
+        .await.map_err(|e| e.to_string())??;
+
+    // ── Step 10: write client_secret.json to local gws config dir ────────────
+    emit_status(&app, "Saving credentials locally…");
+    std::fs::create_dir_all(&cfg).map_err(|e| e.to_string())?;
+    let cfg10 = cfg.clone();
+    tokio::task::spawn_blocking(move || write_client_secret_json(&cfg10, &client_id, &client_secret))
+        .await.map_err(|e| e.to_string())??;
+
+    // ── Step 11: gws auth login (Gmail OAuth consent in browser) ─────────────
+    emit_status(&app, "Completing Gmail authorization in browser…");
+    let cfg11 = cfg.clone();
+    let app11 = app.clone();
+    tokio::task::spawn_blocking(move || {
+        run_gws_auth_cmd(&["auth", "login", "-s", "gmail"], &cfg11, &app11)
+    }).await.map_err(|e| e.to_string())??;
+
+    // ── Step 12: verify email + persist session + fetch inbox ─────────────────
     emit_status(&app, "Verifying Gmail access…");
-    let staging_for_verify = staging_dir.clone();
-    let params = serde_json::json!({ "userId": "me" }).to_string();
+    let cfg12 = cfg.clone();
+    let params12 = serde_json::json!({ "userId": "me" }).to_string();
     let profile = tokio::task::spawn_blocking(move || {
-        run_gws_json(
-            &staging_for_verify,
-            &["gmail", "users", "getProfile", "--params", &params],
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+        run_gws_json(&cfg12, &["gmail", "users", "getProfile", "--params", &params12])
+    }).await.map_err(|e| e.to_string())??;
 
     let verified_email = profile["emailAddress"]
         .as_str()
         .ok_or("Could not read email address from Google.")?
         .to_string();
 
-    // ── Step 7: move staging dir → final per-user location ───────────────────
-    emit_status(&app, "Saving account configuration…");
-    let final_cfg = gws_config_dir(&verified_email);
-    if let Some(parent) = final_cfg.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if final_cfg.exists() {
-        let _ = std::fs::remove_dir_all(&final_cfg);
-    }
-    std::fs::rename(&staging_dir, &final_cfg)
-        .map_err(|e| format!("Failed to move auth config: {}", e))?;
-
-    // ── Step 8: write session.json + persist account list ────────────────────
-    emit_status(&app, "Saving session…");
+    emit_status(&app, "Saving account…");
     let ve = verified_email.clone();
     tokio::task::spawn_blocking(move || write_session(&ve))
-        .await
-        .map_err(|e| e.to_string())??;
-
+        .await.map_err(|e| e.to_string())??;
     add_account(&verified_email)?;
     *state.current_account.lock().unwrap() = Some(verified_email.clone());
 
-    // ── Step 9: fetch inbox ───────────────────────────────────────────────────
     emit_status(&app, "Loading your inbox…");
     let inbox = fetch_gws_inbox(&verified_email, "INBOX", 25).await?;
-
     Ok(inbox)
 }
 
@@ -1572,6 +1785,104 @@ async fn fetch_outlook_thread(
     Ok(emails)
 }
 
+// ─── AI writing — OpenRouter / Gemini ─────────────────────────────────────────
+
+const OPENROUTER_API_KEY: &str = env!("OPENROUTER_API_KEY");
+const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+
+/// reply_type: "reply" | "reply_all" | "compose" | "improve"
+#[tauri::command]
+async fn ai_suggest(
+    subject: String,
+    sender_name: String,
+    email_body: String,
+    current_draft: Option<String>,
+    reply_type: String,
+    regenerate: Option<bool>,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let is_regen = regenerate.unwrap_or(false);
+
+    let system = "You are a professional email writing assistant.\n\
+        STRICT formatting rules — follow exactly:\n\
+        1. Start with a greeting on its own line, e.g. 'Hi [Name],'\n\
+        2. Leave a blank line after the greeting\n\
+        3. Write the body in short focused paragraphs, each separated by a blank line\n\
+        4. End with a professional sign-off on its own line, e.g. 'Kind regards,' or 'Best,'\n\
+        5. If listing items, put each item on its own numbered line\n\
+        6. NEVER use markdown — no **bold**, no *italic*, no bullet points with *\n\
+        7. Output ONLY the email body — no subject prefix, no extra commentary\n\
+        8. Use \\n between lines and \\n\\n between paragraphs";
+
+    let user = match reply_type.as_str() {
+        "improve" => {
+            let draft = current_draft.as_deref().unwrap_or(email_body.as_str());
+            if is_regen {
+                format!("Give a different improved version of this email draft:\n\n{}", draft)
+            } else {
+                format!("Improve this email draft, keeping the same intent and tone:\n\n{}", draft)
+            }
+        }
+        "compose" => {
+            if is_regen {
+                format!("Give a different version of a professional email about: {}", email_body)
+            } else {
+                format!("Write a professional email about: {}", email_body)
+            }
+        }
+        _ => {
+            // reply / reply_all
+            let prefix = if is_regen {
+                "Write a different professional reply to this email"
+            } else {
+                "Write a professional reply to this email"
+            };
+            let draft_hint = current_draft
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .map(|d| format!("\n\nMy draft so far:\n{}", d))
+                .unwrap_or_default();
+            format!(
+                "{}\n\nSubject: {}\nFrom: {}\n\nOriginal message:\n{}{}",
+                prefix, subject, sender_name, email_body, draft_hint
+            )
+        }
+    };
+
+    let body = serde_json::json!({
+        "model": "google/gemini-2.5-flash-lite-preview-09-2025",
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user",   "content": user   }
+        ],
+        "max_tokens": 1024,
+        "temperature": if is_regen { 0.9_f64 } else { 0.7_f64 }
+    });
+
+    let resp: serde_json::Value = state
+        .http_client
+        .post(OPENROUTER_URL)
+        .header("Authorization", format!("Bearer {}", OPENROUTER_API_KEY))
+        .header("HTTP-Referer", "https://mailfusion.app")
+        .header("X-Title", "MailFusion")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("OpenRouter request failed: {}", e))?
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse OpenRouter response: {}", e))?;
+
+    if let Some(err) = resp["error"]["message"].as_str() {
+        return Err(format!("AI error: {}", err));
+    }
+
+    resp["choices"][0]["message"]["content"]
+        .as_str()
+        .ok_or_else(|| "No content in AI response".to_string())
+        .map(|s| s.trim().to_string())
+}
+
 // ─── Notes ────────────────────────────────────────────────────────────────────
 
 #[tauri::command]
@@ -1620,6 +1931,8 @@ pub fn run() {
             fetch_outlook_thread,
             mark_outlook_email_read,
             download_outlook_attachment,
+            // AI writing
+            ai_suggest,
             // Misc
             read_note,
             write_note,

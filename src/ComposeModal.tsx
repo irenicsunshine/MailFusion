@@ -19,6 +19,7 @@ interface AttachFile {
 }
 
 type SendState = "idle" | "sending" | "sent" | "error";
+type AiState   = "idle" | "loading" | "done" | "error";
 
 export default function ComposeModal({
   onClose,
@@ -41,11 +42,17 @@ export default function ComposeModal({
   const [attachments, setAttachments] = useState<AttachFile[]>([]);
   const [showLinkDialog, setShowLinkDialog] = useState(false);
   const [linkUrl, setLinkUrl] = useState("");
+  const [showAiInput, setShowAiInput] = useState(false);
+  const [aiPromptText, setAiPromptText] = useState("");
+  const [aiSuggestion, setAiSuggestion] = useState("");
+  const [aiState, setAiState] = useState<AiState>("idle");
+  const [aiError, setAiError] = useState("");
 
   const toRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const linkInputRef = useRef<HTMLInputElement>(null);
+  const aiInputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     if (defaultBody) {
@@ -120,6 +127,169 @@ export default function ComposeModal({
     setAttachments(prev => prev.filter((_, i) => i !== idx));
   }
 
+  // ── AI helpers ────────────────────────────────────────────────────────────
+
+  const GHOST_ID = "ai-ghost-span";
+
+  function stripHtml(html: string): string {
+    const div = document.createElement("div");
+    div.innerHTML = html;
+    return div.innerText || div.textContent || "";
+  }
+
+  function removeGhostSpan() {
+    bodyRef.current?.querySelector(`#${GHOST_ID}`)?.remove();
+  }
+
+  function insertGhostText(text: string) {
+    if (!bodyRef.current) return;
+    removeGhostSpan();
+    const ghost = document.createElement("span");
+    ghost.id = GHOST_ID;
+    ghost.className = "ai-ghost-text";
+    ghost.setAttribute("contenteditable", "false");
+    // Escape HTML then convert newlines to <br> so structure renders properly
+    ghost.innerHTML = text
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/\n/g, "<br>");
+    bodyRef.current.appendChild(ghost);
+    // place cursor just before ghost span
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.setStartBefore(ghost);
+    range.collapse(true);
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    bodyRef.current.focus();
+  }
+
+  function acceptGhostText() {
+    const ghost = bodyRef.current?.querySelector(`#${GHOST_ID}`) as HTMLElement | null;
+    if (!ghost) return;
+    // Strip ghost styling, keep the formatted innerHTML (<br> line breaks intact)
+    ghost.removeAttribute("id");
+    ghost.removeAttribute("contenteditable");
+    ghost.className = "";
+    ghost.style.color = "";
+    ghost.style.fontStyle = "";
+    // Move cursor to end of accepted content
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.setStartAfter(ghost);
+    range.collapse(true);
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    setAiSuggestion("");
+    setAiState("idle");
+    setBodyEmpty(false);
+  }
+
+  function editGhostText() {
+    const ghost = bodyRef.current?.querySelector(`#${GHOST_ID}`) as HTMLElement | null;
+    if (!ghost) return;
+    // Strip ghost styling → becomes a highlighted editable span so user can see what's AI text
+    ghost.removeAttribute("id");
+    ghost.removeAttribute("contenteditable");
+    ghost.className = "ai-edit-highlight";
+    // Place cursor at the very start of the accepted content
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.setStart(ghost, 0);
+    range.collapse(true);
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    bodyRef.current?.focus();
+    setAiSuggestion("");
+    setAiState("idle");
+    setBodyEmpty(false);
+  }
+
+  function dismissGhost() {
+    removeGhostSpan();
+    setAiSuggestion("");
+    setAiState("idle");
+  }
+
+  function handleBodyKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (!aiSuggestion) return;
+    if (e.key === "Tab") {
+      e.preventDefault();
+      acceptGhostText();
+      return;
+    }
+    // Escape, Backspace, or any printable character → dismiss
+    if (e.key === "Escape" || e.key === "Backspace" || (e.key.length === 1 && !e.ctrlKey && !e.metaKey)) {
+      dismissGhost();
+    }
+  }
+
+  function handleAiButtonClick() {
+    if (aiSuggestion) { dismissGhost(); return; }
+    if (aiState === "loading") return;
+    const hasContext = !!defaultQuote || !bodyEmpty;
+    if (!hasContext) {
+      setShowAiInput(v => !v);
+      setTimeout(() => aiInputRef.current?.focus(), 30);
+    } else {
+      runAiSuggest(false);
+    }
+  }
+
+  async function runAiSuggest(isRegenerate: boolean, composeIntent?: string) {
+    setAiState("loading");
+    setAiError("");
+    removeGhostSpan();
+    setAiSuggestion("");
+    setShowAiInput(false);
+
+    const currentDraft = bodyRef.current?.innerText?.trim() || "";
+    const replyType: string = defaultQuote
+      ? "reply"
+      : composeIntent
+      ? "compose"
+      : !bodyEmpty
+      ? "improve"
+      : "compose";
+
+    let emailBody = "";
+    if (defaultQuote) {
+      emailBody = stripHtml(defaultQuote);
+    } else if (composeIntent) {
+      emailBody = composeIntent;
+    } else {
+      emailBody = currentDraft;
+    }
+
+    try {
+      const result = await invoke<string>("ai_suggest", {
+        subject: subject.trim() || "No subject",
+        senderName: defaultTo || "the sender",
+        emailBody,
+        currentDraft: currentDraft || null,
+        replyType,
+        regenerate: isRegenerate,
+      });
+      setAiSuggestion(result);
+      setAiState("done");
+      insertGhostText(result);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : String(err));
+      setAiState("error");
+    }
+  }
+
+  function handleAiInputKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (aiPromptText.trim()) runAiSuggest(false, aiPromptText.trim());
+    }
+    if (e.key === "Escape") { setShowAiInput(false); setAiPromptText(""); }
+  }
+
+  // ── Send ──────────────────────────────────────────────────────────────────
+
   async function handleSend() {
     if (!to.trim()) { toRef.current?.focus(); return; }
     if (!subject.trim()) { setErrorMsg("Subject is required."); return; }
@@ -154,6 +324,12 @@ export default function ComposeModal({
   }
 
   function handleKeyDown(e: React.KeyboardEvent) {
+    // Tab anywhere in modal accepts ghost suggestion
+    if (e.key === "Tab" && aiSuggestion) {
+      e.preventDefault();
+      acceptGhostText();
+      return;
+    }
     if (e.key === "Escape") { if (expanded) { setExpanded(false); return; } onClose(); }
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") handleSend();
   }
@@ -244,9 +420,9 @@ export default function ComposeModal({
 
             {/* ── Body ── */}
             <div className="compose-body-wrap">
-              {bodyEmpty && <p className="compose-placeholder">Write your message…</p>}
+              {bodyEmpty && !aiSuggestion && <p className="compose-placeholder">Write your message…</p>}
               <div ref={bodyRef} contentEditable suppressContentEditableWarning
-                onInput={handleBodyInput} className="compose-body" />
+                onInput={handleBodyInput} onKeyDown={handleBodyKeyDown} className="compose-body" />
             </div>
 
             {/* ── Quoted body toggle ── */}
@@ -266,6 +442,79 @@ export default function ComposeModal({
                   />
                 )}
               </div>
+            )}
+
+            {/* ── AI compose input (shown when body is empty) ── */}
+            {showAiInput && (
+              <div className="ai-input-panel">
+                <textarea
+                  ref={aiInputRef}
+                  className="ai-input-textarea"
+                  placeholder="Describe what to write… (e.g. 'follow up on project proposal')"
+                  value={aiPromptText}
+                  rows={2}
+                  onChange={e => setAiPromptText(e.target.value)}
+                  onKeyDown={handleAiInputKeyDown}
+                />
+                <div className="ai-input-actions">
+                  <button
+                    className="ai-generate-btn"
+                    disabled={!aiPromptText.trim()}
+                    onClick={() => { if (aiPromptText.trim()) runAiSuggest(false, aiPromptText.trim()); }}
+                  >
+                    Generate
+                  </button>
+                  <button className="ai-cancel-btn" onClick={() => { setShowAiInput(false); setAiPromptText(""); }}>
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* ── AI ghost hint bar ── */}
+            {aiState === "done" && aiSuggestion && (
+              <div className="ai-ghost-hint">
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" style={{ flexShrink: 0 }}>
+                  <path d="M12 2C12 2 13.5 7.5 18 9C13.5 10.5 12 16 12 16C12 16 10.5 10.5 6 9C10.5 7.5 12 2 12 2Z" fill="url(#ghint)"/>
+                  <defs><linearGradient id="ghint" x1="6" y1="2" x2="18" y2="16" gradientUnits="userSpaceOnUse">
+                    <stop stopColor="#4285f4"/><stop offset="0.5" stopColor="#9c27b0"/><stop offset="1" stopColor="#ea4335"/>
+                  </linearGradient></defs>
+                </svg>
+                <span className="ai-ghost-hint-label">AI suggestion</span>
+                <span className="ai-ghost-hint-sep">·</span>
+                {/* Primary action: Accept */}
+                <button
+                  className="ai-hint-accept-btn"
+                  onMouseDown={e => { e.preventDefault(); acceptGhostText(); }}
+                >
+                  ✓ Accept
+                </button>
+                <span className="ai-ghost-hint-sep">·</span>
+                {/* Edit: insert as highlighted editable text */}
+                <button
+                  className="ai-ghost-regen-btn"
+                  onMouseDown={e => { e.preventDefault(); editGhostText(); }}
+                >
+                  ✎ Edit
+                </button>
+                <span className="ai-ghost-hint-sep">·</span>
+                <button
+                  className="ai-ghost-regen-btn"
+                  onMouseDown={e => { e.preventDefault(); runAiSuggest(true); }}
+                >
+                  ↺ Regenerate
+                </button>
+                <span className="ai-ghost-hint-sep">·</span>
+                <button
+                  className="ai-ghost-dismiss-btn"
+                  onMouseDown={e => { e.preventDefault(); dismissGhost(); }}
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+            {aiState === "error" && aiError && (
+              <div className="ai-ghost-hint ai-ghost-hint-error">{aiError}</div>
             )}
 
             {/* ── Attachments chips ── */}
@@ -334,6 +583,35 @@ export default function ComposeModal({
                     <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
                   </svg>
                 </FmtBtn>
+                <div className="compose-divider" />
+                {/* AI Suggest button */}
+                <button
+                  className={`compose-ai-btn${aiState === "loading" ? " ai-loading" : ""}${aiSuggestion ? " ai-active" : ""}`}
+                  title={aiSuggestion ? "Dismiss suggestion" : "AI Suggest (write or improve)"}
+                  onMouseDown={e => { e.preventDefault(); handleAiButtonClick(); }}
+                >
+                  {aiState === "loading" ? (
+                    /* spinning sparkle on purple bg */
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" className="ai-spin">
+                      <path d="M12 2C12 2 13.8 8 19 10C13.8 12 12 18 12 18C12 18 10.2 12 5 10C10.2 8 12 2 12 2Z" fill="white" opacity="0.9"/>
+                    </svg>
+                  ) : (
+                    /* Gemini 4-point star + magic pencil — white on purple */
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+                      {/* large Gemini sparkle */}
+                      <path d="M10 2C10 2 11.5 7.5 16 9.5C11.5 11.5 10 17 10 17C10 17 8.5 11.5 4 9.5C8.5 7.5 10 2 10 2Z"
+                        fill="white" />
+                      {/* small sparkle dot top-right */}
+                      <path d="M18 2C18 2 18.6 4.2 20.5 5C18.6 5.8 18 8 18 8C18 8 17.4 5.8 15.5 5C17.4 4.2 18 2 18 2Z"
+                        fill="white" opacity="0.75" />
+                      {/* magic pencil */}
+                      <path d="M14 16l4.5-4.5 1.8 1.8L15.8 18l-2.2.4.4-2.4Z" fill="white" opacity="0.95"/>
+                      <path d="M17.8 12.2l1-1 1.8 1.8-1 1" fill="white" opacity="0.7"/>
+                      {/* pencil tip sparkle dot */}
+                      <circle cx="13.8" cy="18.2" r="0.6" fill="white" opacity="0.6"/>
+                    </svg>
+                  )}
+                </button>
                 <input
                   ref={fileInputRef}
                   type="file"
