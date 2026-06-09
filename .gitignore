@@ -14,6 +14,9 @@ src-tauri/.env
 # Google OAuth credentials — populate locally, never commit
 src-tauri/resources/client_secret.json
 
+# PI local sessions/cache
+.pi/runtime/
+
 node_modules
 dist
 dist-ssr
@@ -35,3 +38,11 @@ src-tauri/target/
 
 # Visual Studio workspace cache
 .vs/
+
+# Ignore local test and agent files
+agent-pi/
+get_outlook.sh
+test-*
+*.sqlite3
+*.backup
+src.backup/

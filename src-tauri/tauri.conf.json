@@ -16,7 +16,8 @@
         "width": 1200,
         "height": 760,
         "minWidth": 900,
-        "minHeight": 600
+        "minHeight": 600,
+        "hiddenTitle": true
       }
     ],
     "security": {
@@ -26,7 +27,11 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "resources": [],
+    "resources": {
+      "../agent-pi/mailfusion-worker.mjs": "agent-pi/mailfusion-worker.mjs",
+      "../.pi/agents-available/mailfusion/CHAT_AGENTS.md": "agent-pi/CHAT_AGENTS.md",
+      "../.pi/agents-available/mailfusion/INTELLIGENCE_AGENTS.md": "agent-pi/INTELLIGENCE_AGENTS.md"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
